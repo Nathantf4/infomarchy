@@ -1,8 +1,13 @@
-//! `agy` history reader. See `history/mod.rs` for the shared output shape.
+//! `agy` (Antigravity CLI) history reader.
+//!
+//! In `collector.ts`, `antigravity`/`agy` is live-only from `/proc` +
+//! `swarm-board.ts` + `omarchy/agents/usage/agy.json` (no separate prompt
+//! history file is ingested into `ai.recent` or `ai.providers`). Kept as a
+//! dedicated module slot for parity with the workspace layout.
 
 use crate::context::CollectContext;
 
-/// Read new history since the last tick and fold it into `out`.
+/// No-op: agy data flows through `swarm_board`, `sessions`, and `usage`.
 pub fn read(ctx: &CollectContext, state: &mut super::HistoryState, out: &mut super::HistoryOutput) {
     let _ = (ctx, state, out);
 }

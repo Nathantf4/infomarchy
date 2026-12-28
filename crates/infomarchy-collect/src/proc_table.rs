@@ -51,7 +51,7 @@ impl ProcTable {
     /// `/proc/<pid>/environ` here — environment is read only for the
     /// documented multiplexer variables, and never for headless agents).
     pub fn scan() -> std::io::Result<Self> {
-        Ok(Self { clk_tck: 100, ..Default::default() })
+        crate::sessions::procfs::scan_proc_table()
     }
 
     pub fn get(&self, pid: i32) -> Option<&Proc> {

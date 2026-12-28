@@ -4,7 +4,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use infomarchy_core::ipc::{IpcCommand, IpcResponse};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+/// Hard cap on a single IPC reply line (easily holds a full snapshot JSON).
+const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Send `cmd` to the daemon at `path` (5 s deadline; snapshots may be large).
 pub async fn send(path: &Path, cmd: &IpcCommand) -> std::io::Result<IpcResponse> {
@@ -15,7 +18,7 @@ pub async fn send(path: &Path, cmd: &IpcCommand) -> std::io::Result<IpcResponse>
         req.push('\n');
         write.write_all(req.as_bytes()).await?;
         let mut line = String::new();
-        BufReader::new(read).read_line(&mut line).await?;
+        BufReader::new(read.take(MAX_RESPONSE_BYTES)).read_line(&mut line).await?;
         Ok::<_, std::io::Error>(serde_json::from_str(line.trim())?)
     };
     tokio::time::timeout(Duration::from_secs(5), fut)

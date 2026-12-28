@@ -5,4 +5,4 @@ pub mod client;
 pub mod server;
 
 pub use client::send;
-pub use server::{serve, IpcRequest};
+pub use server::{bind, serve, serve_bound, IpcRequest};

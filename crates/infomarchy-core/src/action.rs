@@ -40,6 +40,19 @@ pub enum ActionRequest {
     WallpaperSelector,
     /// Focus a swarm coordinator (agy pid holding the presence lock).
     FocusSwarm { swarm_id: String, pid: Option<i32> },
+    /// Move a Hyprland client silently to workspace 1..=10 (`movetoworkspacesilent`).
+    MoveWindowToWorkspace { address: String, workspace: u32 },
+    /// Control the active MPRIS media player (Media card).
+    MediaControl { op: MediaOp },
+}
+
+/// Media playback control verb (MPRIS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MediaOp {
+    PlayPause,
+    Next,
+    Previous,
 }
 
 /// Outcome of an action, reported back to the UI as a toast/status.

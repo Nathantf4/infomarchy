@@ -15,12 +15,15 @@ pub struct IpcRequest {
     pub reply: oneshot::Sender<IpcResponse>,
 }
 
-/// Bind `path` (replacing a stale socket, refusing a live one), chmod 0600,
-/// and serve until the receiver side of `tx` is dropped.
-pub async fn serve(path: &Path, tx: mpsc::Sender<IpcRequest>) -> std::io::Result<()> {
-    if path.exists() {
+/// Bind `path` (replacing a stale socket, refusing a live one) and chmod 0600.
+/// Call this before launching the UI so duplicate daemons fail fast.
+pub async fn bind(path: &Path) -> std::io::Result<UnixListener> {
+    if std::fs::symlink_metadata(path).is_ok() {
         if tokio::net::UnixStream::connect(path).await.is_ok() {
-            return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "infomarchy daemon already running"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "infomarchy daemon already running",
+            ));
         }
         std::fs::remove_file(path)?;
     }
@@ -29,6 +32,11 @@ pub async fn serve(path: &Path, tx: mpsc::Sender<IpcRequest>) -> std::io::Result
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
+    Ok(listener)
+}
+
+/// Serve requests on an already-bound listener until `tx` is closed.
+pub async fn serve_bound(listener: UnixListener, tx: mpsc::Sender<IpcRequest>) -> std::io::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
         if tx.is_closed() {
@@ -59,4 +67,11 @@ pub async fn serve(path: &Path, tx: mpsc::Sender<IpcRequest>) -> std::io::Result
             let _ = write.shutdown().await;
         });
     }
+}
+
+/// Bind `path` (replacing a stale socket, refusing a live one), chmod 0600,
+/// and serve until the receiver side of `tx` is dropped.
+pub async fn serve(path: &Path, tx: mpsc::Sender<IpcRequest>) -> std::io::Result<()> {
+    let listener = bind(path).await?;
+    serve_bound(listener, tx).await
 }

@@ -38,7 +38,7 @@ pub mod theme;
 pub mod upstairs;
 pub mod usage;
 
-pub use action::{ActionRequest, ActionResult};
+pub use action::{ActionRequest, ActionResult, MediaOp};
 pub use heatmap::{ActivityHeatmap, ForgeHeatmap, GitHubHeatmap, GiteaHeatmap};
 pub use ipc::{IpcCommand, IpcResponse};
 pub use machine::MachineStats;

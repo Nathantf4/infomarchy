@@ -164,7 +164,14 @@ pub fn parse_msg(words: &[String]) -> anyhow::Result<IpcCommand> {
         "hide-quiet" => IpcCommand::HideQuiet { op: op() },
         "quiet-minutes" => IpcCommand::QuietMinutes { value: rest.iter().find_map(|w| w.parse().ok()) },
         "ollama-host" => IpcCommand::OllamaHost { value: rest.iter().find(|w| *w != "set" && *w != "get").cloned() },
-        "wallpaper-opacity" => IpcCommand::WallpaperOpacity { value: rest.first().and_then(|v| v.parse().ok()).unwrap_or(0.32) },
+        "wallpaper-opacity" => {
+            let value = rest
+                .first()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| anyhow::anyhow!("usage: wallpaper-opacity <0..1>"))?;
+            IpcCommand::WallpaperOpacity { value }
+        }
         "background" => match rest.first().map(String::as_str) {
             Some("set") => IpcCommand::BackgroundSet { path: rest.get(1).cloned().unwrap_or_default() },
             Some("selector") => IpcCommand::BackgroundSelector,
@@ -240,6 +247,24 @@ mod tests {
         assert_eq!(parse_msg(&w("section procs off")).unwrap(), IpcCommand::Section { id: "procs".into(), op: Toggle::Set(false) });
         assert_eq!(parse_msg(&w("section set procs yes")).unwrap(), IpcCommand::Section { id: "procs".into(), op: Toggle::Set(true) });
         assert_eq!(parse_msg(&w("section toggle procs")).unwrap(), IpcCommand::Section { id: "procs".into(), op: Toggle::Toggle });
+        assert_eq!(parse_msg(&w("wallpaper-opacity 0.5")).unwrap(), IpcCommand::WallpaperOpacity { value: 0.5 });
+        assert!(parse_msg(&w("wallpaper-opacity bad")).is_err());
+        assert_eq!(parse_msg(&w("sessions-snapshot")).unwrap(), IpcCommand::SessionsSnapshot);
         assert!(parse_msg(&w("bogus")).is_err());
+    }
+
+    #[test]
+    fn cli_subcommands_parse() {
+        assert!(Cli::try_parse_from(["infomarchy", "toggle-overlay"]).is_ok());
+        assert!(Cli::try_parse_from(["infomarchy", "toggle-visible"]).is_ok());
+        assert!(Cli::try_parse_from(["infomarchy", "refresh"]).is_ok());
+        assert!(Cli::try_parse_from(["infomarchy", "demo", "on"]).is_ok());
+        assert!(Cli::try_parse_from(["infomarchy", "theme-reload"]).is_ok());
+        assert!(Cli::try_parse_from(["infomarchy", "snapshot", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["infomarchy", "snapshot", "--direct"]).is_ok());
+        assert!(Cli::try_parse_from(["infomarchy", "snapshot", "--demo"]).is_ok());
+        assert!(Cli::try_parse_from(["infomarchy", "sessions-snapshot"]).is_ok());
+        assert!(Cli::try_parse_from(["infomarchy", "daemon", "--layer", "bottom", "--demo"]).is_ok());
+        assert!(Cli::try_parse_from(["infomarchy", "msg", "overlay", "toggle"]).is_ok());
     }
 }

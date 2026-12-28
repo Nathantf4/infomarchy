@@ -4,11 +4,14 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::process::Command;
 
 use crate::{CollectError, Result};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Default subprocess deadline (collector.ts `run(argv, 1500)`).
 pub const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -76,7 +79,8 @@ pub fn write_private_state_file(dir: &Path, name: &str, text: &str) -> Result<()
     if !dir.exists() {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     }
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
     {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
