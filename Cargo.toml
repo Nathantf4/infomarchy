@@ -1,0 +1,83 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/infomarchy-core",
+    "crates/infomarchy-collect",
+    "crates/infomarchy-actions",
+    "crates/infomarchy-ui",
+    "crates/infomarchy",
+]
+default-members = ["crates/infomarchy"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+
+# Versions verified on rustc/cargo 1.100.0 (2026-12-28): `cargo check` + full
+# `cargo build` of an iced_layershell daemon (Background + Overlay surfaces,
+# Canvas, image, transparent style) with every dependency below.
+[workspace.dependencies]
+# internal
+infomarchy-core = { path = "crates/infomarchy-core" }
+infomarchy-collect = { path = "crates/infomarchy-collect" }
+infomarchy-actions = { path = "crates/infomarchy-actions" }
+infomarchy-ui = { path = "crates/infomarchy-ui" }
+
+# UI — iced 0.14 + iced_layershell 0.19.1 (waycrate/exwlshelleventloop).
+# NOTE: winit-core/winit-common MUST stay locked at 0.31.0-beta.2 in Cargo.lock;
+# beta.5 breaks iced_exdevtools 0.19.1 (non-exhaustive NativeKeyCode). See
+# ARCHITECTURE.md "Dependency pins".
+iced = { version = "0.14", default-features = false, features = [
+    "wgpu", "tiny-skia", "crisp", "wayland", "web-colors",
+    "canvas", "image", "svg", "tokio", "advanced", "lazy",
+] }
+iced_layershell = "0.19.1"
+
+# runtime / serialization
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs", "net", "io-util", "signal"] }
+futures = "0.3.34"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+indexmap = { version = "2", features = ["serde"] }
+toml = "1.2"
+chrono = { version = "0.4.46", default-features = false, features = ["std", "clock", "serde"] }
+anyhow = "1.0.105"
+thiserror = "2.0.27"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+regex = "1.13"
+clap = { version = "4.6", features = ["derive"] }
+tempfile = "3.27"
+
+# collectors / system
+rusqlite = { version = "0.44", features = ["bundled"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+notify = "9"
+procfs = "0.18"
+nix = { version = "0.32", features = ["signal", "process", "user", "fs", "socket"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+notify-rust = { version = "4.19", default-features = false, features = ["z"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Wave 1 scaffold declares each crate's full dependency set up front so Wave 2
+# workers never have to edit a shared Cargo.toml. Re-enable once filled in.
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = "debuginfo"
+
+[profile.dev.package."*"]
+# Keep dependencies (wgpu, image decoders, cosmic-text) fast in debug runs.
+opt-level = 2

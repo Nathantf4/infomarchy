@@ -1,0 +1,22 @@
+[package]
+name = "infomarchy-core"
+description = "Shared snapshot schema, settings, theme, IPC types and redaction helpers for Infomarchy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+toml.workspace = true
+regex.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

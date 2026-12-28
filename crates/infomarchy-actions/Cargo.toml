@@ -1,0 +1,30 @@
+[package]
+name = "infomarchy-actions"
+description = "Infomarchy side effects: Hyprland/multiplexer focus, previews, Ollama, session control, notifications, theme+wallpaper watch, settings store, Unix-socket IPC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+infomarchy-core.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+notify.workspace = true
+nix.workspace = true
+image.workspace = true
+zbus.workspace = true
+notify-rust.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

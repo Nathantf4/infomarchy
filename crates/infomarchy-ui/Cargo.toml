@@ -1,0 +1,22 @@
+[package]
+name = "infomarchy-ui"
+description = "Infomarchy desk + overlay UI on iced 0.14 / iced_layershell 0.19.1 (wgpu/Vulkan)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+infomarchy-core.workspace = true
+infomarchy-actions.workspace = true
+iced.workspace = true
+iced_layershell.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+indexmap.workspace = true
+
+[lints]
+workspace = true

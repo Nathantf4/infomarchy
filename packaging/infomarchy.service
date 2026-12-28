@@ -1,0 +1,20 @@
+[Unit]
+Description=Infomarchy — AI operations desk (desk + overlay + collector)
+Documentation=file://%h/Projects/infomarchy-rust/ARCHITECTURE.md
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/infomarchy daemon
+Restart=on-failure
+RestartSec=2
+# Collector subprocesses (git, gh, nvidia-smi, hyprctl) must not linger.
+KillMode=control-group
+Environment=INFOMARCHY_LOG=warn
+# Keep the desk responsive under load; collectors are cheap.
+Nice=5
+
+[Install]
+WantedBy=graphical-session.target
