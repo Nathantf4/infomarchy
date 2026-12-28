@@ -18,6 +18,7 @@ import { githubFetchEnabled, githubRefreshDue, githubRepoFromRemote, githubSnaps
 import { giteaConfig, giteaRefreshDue, giteaSnapshot, parseGiteaStore, refreshGiteaActivity } from "./gitea-activity";
 import { attentionSignal, parseCommitSummary, parseDiffNumstat, parseGitStatus, projectHealth, repoCollisions, workspaceGroups, resourceDelta, limitForecast } from "./ai-ops";
 import { deriveNotificationEvents } from "./notification-events";
+import { collectSwarms } from "./swarm-board";
 
 const HOME = process.env.HOME || "/root";
 const XDG_STATE = process.env.XDG_STATE_HOME || join(HOME, ".local/state");
@@ -52,6 +53,7 @@ const MAX_JSON_DEPTH = 24;
 const MAX_SNAPSHOT_BYTES = 960 * 1024;
 const OUTPUT_FRAME_CHARS = 12 * 1024;
 const currentAgentRaw: Record<string, number> = {};
+const codexRollouts = new Map<string, { path: string; cwd: string; startedAt: number }>();
 const currentCiByRepo: Record<string, any> = {};
 let currentOpencodeTotals: any = null;
 
@@ -388,7 +390,7 @@ async function githubActivity() {
 // GitHub keeps the desktop and overlay on one private activity cache.
 async function giteaActivity() {
   const configRoot = process.env.XDG_CONFIG_HOME || join(HOME, ".config");
-  const config = giteaConfig(read(join(configRoot, "tea/config.yml"), 256 * 1024));
+  const config = giteaConfig(process.env.INFOMARCHY_SKIP_GITEA === "1" ? null : read(join(configRoot, "tea/config.yml"), 256 * 1024));
   const store = parseGiteaStore(read(GITEA_FILE), config.key);
   if (instanceId() !== "overlay" && config.state === "ready" && giteaRefreshDue(store, now)) {
     await refreshGiteaActivity(store, config, now);
@@ -400,7 +402,7 @@ async function giteaActivity() {
 // ---------------------------------------------------------------- machine
 function cpu() {
   const line = (read("/proc/stat") || "").split("\n")[0].split(/\s+/).slice(1).map(Number);
-  const idle = line[3] + line[4], total = line.reduce((a, b) => a + b, 0);
+  const idle = line[3] + line[4], total = line.slice(0, 8).reduce((a, b) => a + b, 0);
   let pct: number | null = null;
   if (prev.cpu && total > prev.cpu.total && dt >= MIN_RATE_DT) {
     pct = 100 * (1 - (idle - prev.cpu.idle) / (total - prev.cpu.total));
@@ -497,10 +499,54 @@ export function parseGpuLine(out: string): { name: string; util: number; memUsed
   if (!numbers.every(n => Number.isFinite(n) && n >= 0) || numbers[2] <= 0) return null;
   return { name: uiString(r[0], 96), util: numbers[0], memUsed: numbers[1] * 1048576, memTotal: numbers[2] * 1048576, temp: numbers[3] };
 }
+// Every GPU (index,uuid,name,util,used,total,temp per line), for one MACHINE row each.
+type GpuRow = { index: number; uuid: string; name: string; util: number; memUsed: number; memTotal: number; temp: number; power: number | null; powerLimit: number | null; fan: number | null; mhz: number | null; holder?: string };
+export function parseGpuLines(out: string): GpuRow[] {
+  const rows: GpuRow[] = [];
+  for (const line of String(out || "").trim().split("\n")) {
+    const r = line.split(",").map(s => s.trim());
+    if (r.length < 7 || !/^\d+$/.test(r[0]) || !r[2]) continue;
+    const numbers = r.slice(3, 7).map(Number);
+    if (!numbers.every(n => Number.isFinite(n) && n >= 0) || numbers[2] <= 0) continue;
+    // Optional trailing power.draw, power.limit, fan.speed, clocks.sm; "[N/A]" reads as null.
+    const extra = r.slice(7, 11).map(v => (v !== "" && Number.isFinite(Number(v)) ? Number(v) : null));
+    rows.push({ index: Number(r[0]), uuid: uiString(r[1], 96), name: uiString(r[2], 96), util: numbers[0], memUsed: numbers[1] * 1048576, memTotal: numbers[2] * 1048576, temp: numbers[3],
+      power: extra[0] ?? null, powerLimit: extra[1] ?? null, fan: extra[2] ?? null, mhz: extra[3] ?? null });
+  }
+  return rows;
+}
+// ~/quant/bin/heavy hands GPUs to jobs (`heavy --gpu`); its registry says which lane holds which GPU,
+// keyed "laptop:<index>" / "upstairs:0". A laptop job holds it while its heavy process heartbeats; an
+// upstairs one while its job-heavy-<id> tmux session is alive (the poller passes those sessions).
+export function heavyGpuHolders(records: any[], nowSec: number, alive: string[] | null = null): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const r of records || []) {
+    if (!r || typeof r.gpu !== "string" || typeof r.id !== "string" || (r.state !== "running" && r.state !== "detached")) continue;
+    const held = r.gpu.startsWith("upstairs:") && alive ? alive.includes("job-heavy-" + r.id) : r.state === "running" && nowSec - Number(r.heartbeat || 0) < 240;
+    if (!held) continue;
+    const lane = uiString(basename(String(r.lane || r.id)).replace(/^recon_/, ""), 48);
+    if (!(out[r.gpu] ||= []).includes(lane)) out[r.gpu].push(lane);
+  }
+  return out;
+}
+function heavyRegistry(): any[] {
+  const dir = `/tmp/heavy-${process.getuid ? process.getuid() : 1000}/jobs`;
+  const records: any[] = [];
+  for (const f of ls(dir)) {
+    if (!f.endsWith(".json")) continue;
+    const r = parseJsonBounded(read(join(dir, f)) || "", 16384, 8);
+    if (r) records.push(r);
+  }
+  return records;
+}
 async function gpu() {
-  if (!Bun.which("nvidia-smi")) return null;
-  const out = await run(["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"], 1200);
-  return parseGpuLine(out);
+  if (!Bun.which("nvidia-smi")) return { first: null, all: [] as ReturnType<typeof parseGpuLines> };
+  const out = await run(["nvidia-smi", "--query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed,clocks.sm", "--format=csv,noheader,nounits"], 1200);
+  const all = parseGpuLines(out);
+  const holders = heavyGpuHolders(heavyRegistry(), Date.now() / 1000);
+  for (const g of all) g.holder = (holders[`laptop:${g.index}`] || []).join(" + ");
+  const f = all[0];
+  return { first: f ? { name: f.name, util: f.util, memUsed: f.memUsed, memTotal: f.memTotal, temp: f.temp } : null, all };
 }
 function temp() {
   let best: number | null = null;
@@ -512,6 +558,153 @@ function temp() {
   return best;
 }
 function uptime() { return parseFloat((read("/proc/uptime") || "0").split(" ")[0]); }
+
+// btop's CPU box: per-thread load and clock, per-core temperature, package power, fans.
+function hwmonByName(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const h of ls("/sys/class/hwmon")) {
+    const name = (read(`/sys/class/hwmon/${h}/name`) || "").trim();
+    if (name && !out[name]) out[name] = `/sys/class/hwmon/${h}`;
+  }
+  return out;
+}
+function num(path: string): number | null {
+  const v = Number((read(path) || "").trim());
+  return (read(path) || "").trim() !== "" && Number.isFinite(v) ? v : null;
+}
+// Super I/O fans are only numbered. ~/.local/state/infomarchy/fans.json names them,
+// e.g. {"fan1": "CPU", "fan2": "front"}; fan1 is the CPU header on this board.
+const FAN_NAMES_FILE = join(STATE_DIR, "fans.json");
+function cpuDetail() {
+  const hw = hwmonByName();
+  const statLines = (read("/proc/stat") || "").split("\n").filter(l => /^cpu\d+ /.test(l));
+  const rawCores: Record<string, { idle: number; total: number }> = {};
+  const coreTemp: Record<number, number> = {};
+  let pkgTemp: number | null = null, tempCrit: number | null = null;
+  if (hw.coretemp) {
+    for (const f of ls(hw.coretemp)) {
+      const m = f.match(/^temp(\d+)_label$/); if (!m) continue;
+      const label = (read(`${hw.coretemp}/${f}`) || "").trim(), t = num(`${hw.coretemp}/temp${m[1]}_input`);
+      if (t === null) continue;
+      const core = label.match(/^Core (\d+)$/);
+      if (core) coreTemp[+core[1]] = t / 1000;
+      else if (/^Package/.test(label)) { pkgTemp = t / 1000; const c = num(`${hw.coretemp}/temp${m[1]}_crit`); tempCrit = c === null ? null : c / 1000; }
+    }
+  }
+  const threads = statLines.map(l => {
+    const r = l.split(/\s+/), id = +r[0].slice(3), v = r.slice(1, 9).map(Number);
+    const idle = v[3] + v[4], total = v.reduce((a, b) => a + b, 0);
+    rawCores[id] = { idle, total };
+    const before = prev.cpuCores?.[id];
+    const pct = before && total > before.total && dt >= MIN_RATE_DT ? 100 * (1 - (idle - before.idle) / (total - before.total)) : null;
+    const khz = num(`/sys/devices/system/cpu/cpu${id}/cpufreq/scaling_cur_freq`);
+    const core = num(`/sys/devices/system/cpu/cpu${id}/topology/core_id`);
+    return { id, core, pct, mhz: khz === null ? null : khz / 1000, temp: core === null ? null : coreTemp[core] ?? null };
+  });
+  // RAPL is root-only by default (CVE-2020-8694); readable only if the operator opened it.
+  const rapl: Record<string, number> = {};
+  const power: Record<string, number | null> = {};
+  let powerReadable = false;
+  for (const zone of ls("/sys/class/powercap")) {
+    if (!/^intel-rapl:\d+(:\d+)?$/.test(zone)) continue;
+    const name = (read(`/sys/class/powercap/${zone}/name`) || "").trim();
+    const e = num(`/sys/class/powercap/${zone}/energy_uj`);
+    if (e === null) continue;
+    powerReadable = true; rapl[zone] = e;
+    const before = prev.rapl?.[zone], range = num(`/sys/class/powercap/${zone}/max_energy_range_uj`) || 0;
+    const delta = typeof before === "number" ? (e >= before ? e - before : e + range - before) : null;
+    power[name] = delta !== null && dt >= MIN_RATE_DT ? delta / 1e6 / dt : null;
+  }
+  const names = parseJsonBounded(read(FAN_NAMES_FILE) || "", 4096, 4) || {};
+  const fans: any[] = [], volts: any[] = [], boardTemps: any[] = [];
+  const sio = Object.entries(hw).find(([n]) => /^(nct|it87|it86|f71|w83)/.test(n));
+  if (sio) {
+    const dir = sio[1];
+    for (const f of ls(dir)) {
+      const m = f.match(/^fan(\d+)_input$/); if (!m) continue;
+      const rpm = num(`${dir}/${f}`); if (!rpm) continue;
+      const pwm = num(`${dir}/pwm${m[1]}`);
+      fans.push({ id: `fan${m[1]}`, label: uiString(names[`fan${m[1]}`] || (m[1] === "1" ? "CPU" : `fan${m[1]}`), 16), rpm, pwmPct: pwm === null ? null : Math.round(pwm / 2.55) });
+    }
+    fans.sort((a, b) => Number(a.id.slice(3)) - Number(b.id.slice(3)));
+    const vcore = num(`${dir}/in0_input`);
+    if (vcore !== null) volts.push({ label: "Vcore", v: vcore / 1000 });
+    for (const f of ls(dir)) {
+      const m = f.match(/^temp(\d+)_label$/); if (!m) continue;
+      const label = (read(`${dir}/${f}`) || "").trim(), t = num(`${dir}/temp${m[1]}_input`);
+      if (t !== null && /^(SYSTIN|CPUTIN)$/.test(label)) boardTemps.push({ label: label === "SYSTIN" ? "board" : "socket", c: t / 1000 });
+    }
+  }
+  const governor = (read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor") || "").trim() || null;
+  const mhz = threads.map(t => t.mhz).filter((v): v is number => v !== null);
+  return {
+    threads, pkgTemp, tempCrit, governor, fans, volts, boardTemps,
+    mhzAvg: mhz.length ? mhz.reduce((a, b) => a + b, 0) / mhz.length : null, mhzMax: mhz.length ? Math.max(...mhz) : null,
+    power: powerReadable ? { package: power["package-0"] ?? null, cores: power["core"] ?? null, uncore: power["uncore"] ?? null, dram: power["dram"] ?? null } : null,
+    _raw: { cores: rawCores, rapl },
+  };
+}
+// btop's process box: every pid's utime+stime since the last tick. Keyed pid:starttime so a
+// reused pid does not inherit a dead process's ticks. 100% = one full core, like btop/top.
+export function parseProcStat(stat: string): { comm: string; state: string; ppid: number; ticks: number; threads: number; start: number; rssPages: number } | null {
+  const open = stat.indexOf("("), close = stat.lastIndexOf(")");
+  if (open < 0 || close < open) return null;
+  const f = stat.slice(close + 2).split(" ");
+  if (f.length < 22) return null;
+  return { comm: stat.slice(open + 1, close), state: f[0], ppid: +f[1], ticks: +f[11] + +f[12], threads: +f[17], start: +f[19], rssPages: +f[21] };
+}
+function topProcs(pids: number[], memTotal: number, limit = 60) {
+  const ticks: Record<string, number> = {};
+  const uids = new Map<string, string>();
+  for (const l of (read("/etc/passwd") || "").split("\n")) { const r = l.split(":"); if (r.length > 2) uids.set(r[2], r[0]); }
+  const rows: any[] = [];
+  let threads = 0;
+  for (const pid of pids) {
+    const s = parseProcStat(read(`/proc/${pid}/stat`) || "");
+    if (!s) continue;
+    const key = `${pid}:${s.start}`;
+    ticks[key] = s.ticks; threads += s.threads;
+    const before = prev.procTicks?.[key];
+    const cpu = typeof before === "number" && dt >= MIN_RATE_DT ? Math.max(0, 100 * (s.ticks - before) / CLK_TCK / dt) : null;
+    const uid = ((read(`/proc/${pid}/status`, 4096) || "").match(/^Uid:\s+(\d+)/m) || [])[1] || "";
+    const cmd = cmdByPid.get(pid) || [];
+    rows.push({ pid, ppid: s.ppid, name: uiString(s.comm, 32), cmd: uiString(cmd.join(" "), 200), user: uiString(uids.get(uid) || uid, 24),
+      state: s.state, threads: s.threads, cpu, mem: s.rssPages * 4096, memPct: memTotal ? 100 * s.rssPages * 4096 / memTotal : 0 });
+  }
+  rows.sort((a, b) => (b.cpu || 0) - (a.cpu || 0) || b.mem - a.mem);
+  const byCpu = rows.slice(0, limit);
+  const byMem = [...rows].sort((a, b) => b.mem - a.mem).slice(0, limit);
+  const list = [...new Map([...byCpu, ...byMem].map(r => [r.pid, r])).values()];
+  return { list, total: rows.length, threads, _ticks: ticks };
+}
+// nvtop's process list: `nvidia-smi pmon` is the one query that names a process's
+// type — G graphics (a compositor, a browser, a terminal), C compute (CUDA), C+G both.
+export function parseGpuPmon(out: string): Array<{ gpu: number; pid: number; type: string; sm: number | null; mem: number | null; enc: number | null; dec: number | null; vram: number | null; name: string }> {
+  const num = (v: string) => (/^\d+(\.\d+)?$/.test(v) ? Number(v) : null);
+  const rows: ReturnType<typeof parseGpuPmon> = [];
+  let cols: string[] = [];
+  for (const line of String(out || "").split("\n")) {
+    if (line.startsWith("#")) { if (!cols.length) cols = line.slice(1).trim().split(/\s+/); continue; }
+    const r = line.trim().split(/\s+/);
+    if (r.length < 4 || !/^\d+$/.test(r[0]) || !/^\d+$/.test(r[1]) || !/^(C|G|C\+G|M|C\+M|G\+M|C\+G\+M)$/.test(r[2])) continue;
+    const at = (c: string) => { const i = cols.indexOf(c); return i >= 0 && i < r.length ? r[i] : "-"; };
+    const nameAt = cols.indexOf("command");
+    rows.push({ gpu: +r[0], pid: +r[1], type: r[2], sm: num(at("sm")), mem: num(at("mem")), enc: num(at("enc")), dec: num(at("dec")),
+      vram: num(at("fb")) === null ? null : num(at("fb"))! * 1048576, name: uiString(r.slice(nameAt >= 0 ? nameAt : r.length - 1).join(" "), 64) });
+  }
+  return rows;
+}
+async function gpuProcs() {
+  if (!Bun.which("nvidia-smi")) return [];
+  const rows = parseGpuPmon(await run(["nvidia-smi", "pmon", "-c", "1", "-s", "um"], 2500));
+  for (const r of rows as any[]) {
+    const cmd = cmdByPid.get(r.pid);
+    if (cmd && cmd.length) r.cmd = uiString(cmd.join(" "), 200);
+    const stat = parseProcStat(read(`/proc/${r.pid}/stat`) || "");
+    if (stat) r.name = uiString(stat.comm, 32);
+  }
+  return rows.sort((a, b) => (b.sm || 0) - (a.sm || 0) || (b.vram || 0) - (a.vram || 0));
+}
 
 // ---------------------------------------------------------------- processes
 type Proc = { pid: number; ppid: number; cmd: string[]; start: number; cwd: string };
@@ -617,6 +810,10 @@ export function providerOf(cmd: string[]): string | null {
       // `claude daemon run` is Claude Code's background-session supervisor. It
       // showed up as a card ("Improving Pi", cwd ~) with nothing to click.
       if (name === "claude" && cmd[1] === "daemon") return null;
+      // Hermes' Claude Subscription DirectSDK provider starts one short-lived `claude -p` per model
+      // request (private claude-directsdk-* files/cwd). Each is a request, not a desk session, and
+      // otherwise fires an "AI session started/ended" toast every turn. (local patch 2026-10-21)
+      if (name === "claude" && cmd.some(a => a.includes("claude-directsdk-"))) return null;
       // Hermes launched via `python -m hermes_cli.main <subcommand>` runs a
       // service/daemon (gateway, proxy, cron, send, ...), not a desk session —
       // those must not become cards. A bare `hermes`, `hermes --yolo`, or the
@@ -798,8 +995,8 @@ export function tmuxPaneForAncestors(ancestors: number[], panes: TmuxPane[], pan
   if (exact) return exact;
   return null;
 }
-// /proc/<pid>/environ was read up to three times per agent per tick (session
-// ids, tmux socket, multiplexer hosts). Read once; the value is per-process.
+// Interactive session IDs and host navigation need environment metadata.
+// Reading procfs still reads the whole environment; never serialize it.
 const environCache = new Map<number, string>();
 function environOf(pid: number): string {
   if (!environCache.has(pid)) environCache.set(pid, read(`/proc/${pid}/environ`) || "");
@@ -829,24 +1026,35 @@ export function sessionIdFrom(provider: string, cmd: string[], environ = ""): st
   }
   return "";
 }
-function childPids(pid: number): number[] {
-  return (read(`/proc/${pid}/task/${pid}/children`) || "").trim().split(/\s+/).filter(Boolean).map(Number);
+export function childPids(pid: number, procRoot = "/proc"): number[] {
+  // A child belongs to the thread that spawned it, not necessarily the leader.
+  const children = new Set<number>();
+  for (const tid of ls(`${procRoot}/${pid}/task`))
+    for (const child of (read(`${procRoot}/${pid}/task/${tid}/children`) || "").trim().split(/\s+/).filter(Boolean))
+      children.add(Number(child));
+  return [...children];
 }
-function processTreeSample(pid: number) {
+export function processTreeSample(pid: number, procRoot = "/proc") {
   const queue = [pid], seen = new Set<number>();
   let ticks = 0, rss = 0;
   while (queue.length) {
     const candidate = queue.shift()!;
     if (!candidate || seen.has(candidate)) continue;
     seen.add(candidate);
-    const stat = read(`/proc/${candidate}/stat`);
+    const stat = read(`${procRoot}/${candidate}/stat`);
     if (stat) {
       const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      ticks += Number(fields[11] || 0) + Number(fields[12] || 0);
+      const value = Number(fields[11] || 0) + Number(fields[12] || 0);
+      const key = `${candidate}:${fields[19]}`;
+      currentAgentRaw[key] = value;
+      // Difference each process separately: an exited child must not erase a
+      // surviving sibling's CPU, and a newly seen child has no rate baseline.
+      const launchedInInterval = dt >= 1 && (btime + Number(fields[19]) / CLK_TCK) * 1000 >= now - dt * 1000;
+      ticks += Math.max(0, value - (prev.agents?.[key] ?? (launchedInInterval ? 0 : value)));
     }
-    const statm = (read(`/proc/${candidate}/statm`) || "").trim().split(/\s+/);
+    const statm = (read(`${procRoot}/${candidate}/statm`) || "").trim().split(/\s+/);
     rss += Number(statm[1] || 0) * 4096;
-    queue.push(...childPids(candidate));
+    queue.push(...childPids(candidate, procRoot));
   }
   return { ticks, rss, pids: [...seen] };
 }
@@ -882,16 +1090,15 @@ function openSessionIds(pid: number, provider: string): string[] {
   }
   return [...ids];
 }
-function processSessionIds(pid: number, provider: string, cmd: string[]): string[] {
+function processSessionIds(pid: number, provider: string, cmd: string[], environ = ""): string[] {
   const ids = new Set<string>();
   function inspectProcess(candidate: number, candidateCmd: string[]) {
-    const envOrArg = sessionIdFrom(provider, candidateCmd, environOf(candidate));
+    const envOrArg = sessionIdFrom(provider, candidateCmd, candidate === pid ? environ : "");
     if (envOrArg) ids.add(envOrArg);
     for (const id of openSessionIds(candidate, provider)) ids.add(id);
   }
   inspectProcess(pid, cmd);
-  // Codex and similar tools pass the current ID into their command/sandbox
-  // descendants. Walk only this agent's small process tree, not all of /proc.
+  // Open transcript/lock files identify descendants without reading their environments.
   const queue = childPids(pid), seen = new Set<number>();
   while (queue.length) {
     const child = queue.shift()!;
@@ -987,7 +1194,7 @@ export function attachSessionTopics(sessions: any[], recentEntries: any[]): any[
 // it never got one — older than STALE_AFTER_MS. Flagged, never auto-killed.
 export const STALE_AFTER_MS = 6 * 3600_000;
 export function sessionStaleness(session: any, stamp = now): { idleSince: number; idleMs: number; unattended: boolean; stale: boolean } {
-  const idleSince = Math.max(Number(session.topicAt || 0), Number(session.startedAt || 0)) || stamp;
+  const idleSince = Math.max(Number(session.activityAt || 0), Number(session.topicAt || 0), Number(session.startedAt || 0)) || stamp;
   const idleMs = Math.max(0, stamp - idleSince);
   const hosts: any[] = Array.isArray(session.hosts) ? session.hosts : [];
   const background = hosts.some(host => host && host.kind === "background");
@@ -1030,6 +1237,85 @@ export function attachStaleness(sessions: any[], stamp = now): any[] {
     session.stale = info.stale;
   }
   return sessions;
+}
+
+
+export function commandModel(cmd: string[]): string {
+  for (let i = 0; i < cmd.length; i++) {
+    if ((cmd[i] === "--model" || cmd[i] === "-m") && cmd[i + 1]) return uiString(cmd[i + 1], 96);
+    if (cmd[i].startsWith("--model=")) return uiString(cmd[i].slice(8), 96);
+  }
+  return "";
+}
+export function fileModifiedAt(path: string): number {
+  try {
+    const st = lstatSync(path);
+    return st.isFile() ? st.mtimeMs : 0;
+  } catch { return 0; }
+}
+export function transcriptModel(text: string, provider: string): string {
+  let model = "";
+  for (const line of text.split("\n")) {
+    try {
+      const e = parseJsonBounded(line, 4096, 16);
+      const value = provider === "codex" ? (e?.type === "turn_context" ? e.payload?.model : "") : (e?.message?.model || e?.attachment?.identity?.modelId);
+      if (typeof value === "string" && value && value !== "<synthetic>") model = uiString(value, 96);
+    } catch {}
+  }
+  return model;
+}
+export function headlessBusy(session: any, activityAt: number, stamp = Date.now()): boolean {
+  const recent = activityAt > 0 && activityAt <= stamp && stamp - activityAt < 120_000;
+  return sessionBusyState({ provider: session.provider, registryBusy: session._registryBusy,
+    titleBusy: session.busy || ((session.provider === "codex" || !!session.headless) && (recent || Number(session.resources?.cpuPct || 0) > 5)) });
+}
+
+export function isHeadlessAgent(provider: string, cmd: string[]): boolean {
+  return provider === "codex" ? cmd.includes("exec") : provider === "claude" && cmd.some(arg => arg === "-p" || arg === "--print");
+}
+export function attachHeadlessActivity(sessions: any[], claudeBase = process.env.CLAUDE_CONFIG_DIR || join(HOME, ".claude"), stamp = Date.now()): void {
+  const owned = new Set(sessions.flatMap(s => s.sessionIds || []));
+  for (const session of sessions) {
+    if (session.provider !== "codex" && session.provider !== "claude") continue;
+    let path = "";
+    if (session.provider === "codex") {
+      path = (session.sessionIds || []).map((id: string) => codexRollouts.get(id)?.path).find(Boolean) || "";
+      // `codex exec` need not write history.jsonl. Resolve its rollout by cwd
+      // and launch time only when exactly one live agent and rollout match.
+      if (!path && sessions.filter(s => s.provider === "codex" && s.cwd === session.cwd).length === 1) {
+        const matches = [...codexRollouts].filter(([id, r]) => !owned.has(id) && r.cwd === session.cwd && Math.abs(r.startedAt - session.startedAt) < 120_000);
+        if (matches.length === 1) {
+          const [id, r] = matches[0]; path = r.path;
+          session.session = id; session.sessionIds = [id]; owned.add(id);
+        }
+      }
+    } else {
+      const cwd = String(session._cwd || session.cwd || "").replace(/^~(?=\/|$)/, HOME);
+      const dir = join(claudeBase, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
+      for (const id of session.sessionIds || []) {
+        const candidate = join(dir, `${id}.jsonl`);
+        if (existsSync(candidate)) { path = candidate; break; }
+      }
+      if (!path && session.headless && sessions.filter(s => s.provider === "claude" && s.cwd === session.cwd).length === 1) {
+        const matches = ls(dir).filter(name => {
+          if (!cleanSessionId(name.replace(/\.jsonl$/, "")) || !name.endsWith(".jsonl") || owned.has(name.slice(0, -6))) return false;
+          try {
+            const first = JSON.parse((readRegularFileHead(join(dir, name), 8192) || "").split("\n")[0]);
+            return Math.abs(Date.parse(first.timestamp) - session.startedAt) < 120_000;
+          } catch { return false; }
+        });
+        if (matches.length === 1) {
+          const id = matches[0].slice(0, -6); path = join(dir, matches[0]);
+          session.session = id; session.sessionIds = [id]; owned.add(id);
+        }
+      }
+    }
+    session.activityAt = path ? fileModifiedAt(path) : 0;
+    session.busy = headlessBusy(session, session.activityAt, stamp);
+    // Activity is stat-only. Model lookup is a bounded tail, only if argv did
+    // not name it; cached models survive tool-only transcript tails.
+    if (!session.model && path) session.model = transcriptModel(readHistoryTail(path, 64 * 1024) || "", session.provider) || prev.sessionModels?.[session.session] || transcriptModel(readRegularFileHead(path, 256 * 1024) || "", session.provider);
+  }
 }
 
 // A generate call that times out must NOT be cached as if it had succeeded:
@@ -1207,7 +1493,37 @@ async function githubCiState(cwd: string): Promise<any> {
   return result;
 }
 
+// Nathan 10-16: many lanes sit in the huge ~/quant repo; running git status/diff for each of them every tick cost ~12 laptop
+// cores. Cache each cwd's repo state for 5 minutes (quant repo only; other repos keep the live behaviour).
+// 10-16 04:58Z: every tick spawns a fresh collector process, so an in-memory map never survived a tick and the
+// quant git bursts (9-18 concurrent git status/diff, ~7 cores) continued. The cache now lives in a state file.
+const REPO_CACHE_FILE = join(STATE_DIR, "repostate-cache.json");
+const repoStateCache: Record<string, { at: number; value: any }> = (() => {
+  const loaded = readJson(REPO_CACHE_FILE);
+  return loaded && typeof loaded === "object" && !Array.isArray(loaded) ? loaded : {};
+})();
+let repoStateCacheDirty = false;
+function flushRepoStateCache() {
+  if (!repoStateCacheDirty) return;
+  const cutoff = Date.now() - 300_000, kept: Record<string, { at: number; value: any }> = {};
+  for (const [k, v] of Object.entries(repoStateCache)) if (v && v.at >= cutoff) kept[k] = v;
+  writePrivateStateFile(STATE_DIR, basename(REPO_CACHE_FILE), JSON.stringify(kept));
+  repoStateCacheDirty = false;
+}
 async function repoState(cwd: string) {
+  if (!cwd) return { root: "", state: null, changes: null, ci: null };
+  if (cwd.includes("/quant/")) {
+    const hit = repoStateCache[cwd];
+    if (hit && typeof hit.at === "number" && Date.now() - hit.at < 300_000) return hit.value;
+    const value = await repoStateLive(cwd);
+    repoStateCache[cwd] = { at: Date.now(), value };
+    repoStateCacheDirty = true;
+    return value;
+  }
+  return repoStateLive(cwd);
+}
+
+async function repoStateLive(cwd: string) {
   if (!cwd) return { root: "", state: null, changes: null, ci: null };
   const [root, status, diff, commitLine, ci] = await Promise.all([
     observationalGit(cwd, ["rev-parse", "--show-toplevel"], 700),
@@ -1410,7 +1726,8 @@ async function tmuxState(winByPid: Map<number, any>, pids: number[]): Promise<{ 
   if (!tmuxRunning || !Bun.which("tmux")) return { panes: [], windows };
   const sockets = new Set<string>();
   for (const pid of pids) {
-    if (!providerOf(cmdByPid.get(pid) || [])) continue;
+    const cmd = cmdByPid.get(pid) || [], provider = providerOf(cmd);
+    if (!provider || isHeadlessAgent(provider, cmd)) continue;
     const socket = tmuxSocketFromEnvironment(environOf(pid));
     if (socket) sockets.add(socket);
     if (sockets.size >= 8) break;
@@ -1467,7 +1784,8 @@ async function liveSessions(pids: number[]) {
     // Direct terminals share ancestry with the agent. Multiplexer servers do
     // not, so tmux is resolved through its pane and attached client below.
     let w: any = windowForProcess(p.pid, winByPid, prov);
-    const environ = environOf(p.pid);
+    const headless = isHeadlessAgent(prov, p.cmd);
+    const environ = headless ? "" : environOf(p.pid);
     const hosts = sessionHostsFromEnvironment(environ);
     for (const ancestor of processAncestors(p.pid).slice(1)) {
       const daemon = backgroundDaemonKind(cmdByPid.get(ancestor) || []);
@@ -1512,7 +1830,7 @@ async function liveSessions(pids: number[]) {
       // reporting "not attached" while its pane was perfectly reachable.
       herdrHost.attached = !!w;
     }
-    const sessionIds = processSessionIds(p.pid, prov, p.cmd);
+    const sessionIds = processSessionIds(p.pid, prov, p.cmd, environ);
     // Claude's own registry wins over heuristics: exact id, display name, and
     // whether this is a background session we can `claude attach` to.
     const registered = prov === "claude" ? claudeRegistry.get(p.pid) : undefined;
@@ -1548,13 +1866,12 @@ async function liveSessions(pids: number[]) {
         const id = hermesByPid.get(child);
         if (id && !sessionIds.includes(id)) { sessionIds.unshift(id); break; }
       }
-    // A reused pid with a fresh process must not inherit the old baseline.
-    const agentKey = `${p.pid}:${Math.round(p.start)}`;
-    currentAgentRaw[agentKey] = sample.ticks;
     const presentation = sessionPresentation(w, p.cmd);
     sessions.push({
       provider: prov, pid: p.pid, cwd: shortPath(p.cwd), project: basename(p.cwd || "") || "/",
       _cwd: p.cwd,
+      headless,
+      model: commandModel(p.cmd),
       startedAt: p.start, uptimeSec: Math.max(0, (now - p.start) / 1000),
       session: sessionIds[0] || "", sessionIds,
       name: sessionName,
@@ -1565,7 +1882,7 @@ async function liveSessions(pids: number[]) {
       window: presentation.window,
       args: presentation.args,
       resources: {
-        cpuPct: resourceDelta(sample.ticks, prev.agents?.[agentKey], dt),
+        cpuPct: resourceDelta(sample.ticks, 0, dt),
         rss: sample.rss,
         processes: sample.pids.length,
         gpuMemory: sample.pids.reduce((sum, child) => sum + (gpuByPid.get(child) || 0), 0) || null,
@@ -1625,7 +1942,6 @@ async function liveSessions(pids: number[]) {
     session.attentionReason = signal?.reason || "";
     session.attentionAction = signal?.action || "";
     session.attentionDetail = signal?.detail || "";
-    delete session._cwd; delete session._registryBusy; delete session._registryBlocked;
   }));
   sessions.sort((a, b) => b.startedAt - a.startedAt);
   return sessions;
@@ -1721,7 +2037,7 @@ export function rolloutCwd(head: string): string {
   if (!match) return "";
   try { return JSON.parse('"' + match[1] + '"'); } catch { return ""; }
 }
-function codexSessionDirectories(base: string): Map<string, string> {
+export function codexSessionDirectories(base: string): Map<string, string> {
   const result = new Map<string, string>();
   const root = join(base, "sessions");
   const files: string[] = [];
@@ -1737,8 +2053,15 @@ function codexSessionDirectories(base: string): Map<string, string> {
   for (const path of files.slice(0, MAX_COLLECTION_ITEMS)) {
     const id = rolloutSessionId(basename(path));
     if (!id || result.has(id)) continue;
-    const cwd = rolloutCwd(readRegularFileHead(path, 4096) || "");
-    if (cwd) result.set(id, shortPath(cwd));
+    const head = readRegularFileHead(path, 4096) || "";
+    const cwd = rolloutCwd(head);
+    if (cwd) {
+      result.set(id, shortPath(cwd));
+      let startedAt = 0;
+      const timestamp = head.match(/^\s*\{\s*"timestamp"\s*:\s*"([^"]+)"/);
+      startedAt = Date.parse(timestamp?.[1] || "") || 0;
+      codexRollouts.set(id, { path, cwd: shortPath(cwd), startedAt });
+    }
   }
   return result;
 }
@@ -2848,6 +3171,17 @@ function demoSnapshot(stamp = Date.now()) {
       ping: { host: "1.1.1.1", label: "cloudflare", ms: 18.6, ok: true }, battery: null,
       gpu: { name: "NVIDIA RTX 4070", util: 31, memUsed: 3_006_477_312, memTotal: 12_884_901_888, temp: 49 },
       temp: 52, uptime: 186_300, externalIp: "203.0.113.42",
+      procs: { total: 412, threads: 2381, list: [
+        { pid: 4121, ppid: 1, name: "python", cmd: "python train.py --epochs 40", user: "alex", state: "R", threads: 24, cpu: 312.4, mem: 4_831_838_208, memPct: 14.1 },
+        { pid: 1873, ppid: 1, name: "Hyprland", cmd: "Hyprland", user: "alex", state: "S", threads: 12, cpu: 6.2, mem: 402_653_184, memPct: 1.2 },
+        { pid: 2290, ppid: 1873, name: "quickshell", cmd: "quickshell -c omarchy", user: "alex", state: "S", threads: 31, cpu: 4.8, mem: 611_319_808, memPct: 1.8 },
+        { pid: 3304, ppid: 1873, name: "chromium", cmd: "chromium --ozone-platform=wayland", user: "alex", state: "S", threads: 44, cpu: 2.1, mem: 1_288_490_188, memPct: 3.7 },
+      ] },
+      gpuProcs: [
+        { gpu: 0, pid: 4121, type: "C", sm: 88, mem: 41, enc: null, dec: null, vram: 2_147_483_648, name: "python", cmd: "python train.py --epochs 40" },
+        { gpu: 0, pid: 1873, type: "G", sm: 3, mem: 1, enc: null, dec: null, vram: 377_487_360, name: "Hyprland", cmd: "Hyprland" },
+        { gpu: 0, pid: 3304, type: "C+G", sm: 1, mem: 0, enc: null, dec: 2, vram: 146_800_640, name: "chromium", cmd: "chromium --ozone-platform=wayland" },
+      ],
     },
     ai: {
       sessions, projects: projectHealth(sessions), workspaces: workspaceGroups(sessions), attention: [sessions[1]], collisions: [],
@@ -2871,19 +3205,46 @@ function demoSnapshot(stamp = Date.now()) {
   };
 }
 
+// SWARM BOARD (swarm-board.ts): live agy swarms. Never fatal — a broken
+// swarm directory must not take the rest of the desk down with it.
+const SWARM_CACHE_FILE = "swarm-board-cache.json";
+function swarmBoard(pids: number[]): { live: any[]; more: any[] } {
+  try {
+    const prevCache = read(join(STATE_DIR, SWARM_CACHE_FILE), 4 * 1024 * 1024);
+    const result = collectSwarms({
+      agyDir: join(HOME, ".gemini", "antigravity-cli"), now: Date.now(), pids,
+      cacheText: prevCache,
+    });
+    if (result.cacheText !== prevCache) {
+      try { writePrivateStateFile(STATE_DIR, SWARM_CACHE_FILE, result.cacheText); } catch {}
+    }
+    return result.swarms;
+  } catch { return { live: [], more: [] }; }
+}
+
 async function runCollector() {
   if (process.argv.includes("--demo")) {
     await emit(frameSnapshot(demoSnapshot()));
     return;
   }
   const pids = scanProcs();
-  const [cpuS, memS, diskS, netS, pingS, gpuS, sessions, ollama, externalIpS, github, gitea] = await Promise.all([
-    Promise.resolve(cpu()), Promise.resolve(mem()), disk(), net(), ping(), gpu(), liveSessions(pids), ollamaState(), externalIp(), githubActivity(), giteaActivity(),
+  const [cpuS, memS, diskS, netS, pingS, gpuS, gpuProcS, sessions, ollama, externalIpS, github, gitea] = await Promise.all([
+    Promise.resolve(cpu()), Promise.resolve(mem()), disk(), net(), ping(), gpu(), gpuProcs(), liveSessions(pids), ollamaState(), externalIp(), githubActivity(), giteaActivity(),
   ]);
+  const procS = topProcs(pids, memS.total);
+  const swarms = swarmBoard(pids);
+  const cpuD = cpuDetail();
   const claude = claudeHistory(), codex = codexHistory(), grok = grokHistory(), grokBot = grokBotHistory(), opencode = opencodeHistory(), pi = piHistory(), hermes = hermesHistory(), kimi = kimiHistory(), cursor = cursorHistory();
   recent.sort((a, b) => b.ts - a.ts);
   for (const entry of recent) entry.activityCell = activityCellIndex(entry.ts, heatDays);
   inferSessionIdsFromRecent(sessions, recent);
+  attachHeadlessActivity(sessions);
+  for (const session of sessions) {
+    if (session.busy) {
+      session.attention = ""; session.attentionReason = ""; session.attentionAction = ""; session.attentionDetail = "";
+    }
+    delete session._cwd; delete session._registryBusy; delete session._registryBlocked;
+  }
   attachSessionTopics(sessions, recent);
   attachGrokBotRoster(sessions, grokBot);
   attachStaleness(sessions);
@@ -2904,7 +3265,9 @@ async function runCollector() {
     ts: now, hyprLua, host: (read("/etc/hostname") || "").trim() || null, user: process.env.USER || null,
     machine: {
       cpu: { pct: cpuS.pct, load: cpuS.load, cores: cpuS.cores }, mem: memS, disks: diskS, net: netS, ping: pingS,
-      battery: battery(), gpu: gpuS, temp: temp(), uptime: uptime(), externalIp: externalIpS.address,
+      battery: battery(), gpu: gpuS.first, gpus: gpuS.all, temp: temp(), uptime: uptime(), externalIp: externalIpS.address,
+      procs: { list: procS.list, total: procS.total, threads: procS.threads }, gpuProcs: gpuProcS,
+      cpuDetail: { ...cpuD, _raw: undefined },
     },
     ai: {
       sessions,
@@ -2918,15 +3281,21 @@ async function runCollector() {
       heatmap: { start: start7, days: heatDays, cells: heat.map(c => [c.n, c.p]) },
       github, gitea,
       recent: dashboardRecent, recentTruncated,
+      swarms,
     },
   };
 
+  try { flushRepoStateCache(); } catch {}
   try {
     writePrivateStateFile(STATE_DIR, basename(PREV_FILE), JSON.stringify({
       ts: now,
       cpu: { ...cpuS._raw, pct: cpuS.pct },
       net: { dev: netS.dev, rx: netS.rx, tx: netS.tx, rxRate: netS.rxRate, txRate: netS.txRate },
       agents: currentAgentRaw,
+      procTicks: procS._ticks,
+      cpuCores: cpuD._raw.cores,
+      rapl: cpuD._raw.rapl,
+      sessionModels: Object.fromEntries(sessions.filter(s => s.session && s.model).map(s => [s.session, s.model])),
       externalIp: externalIpS,
       topicSummaries,
       ciByRepo: currentCiByRepo,

@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { Database } from "bun:sqlite";
 import { tmpdir } from "os";
 import { join, relative } from "path";
-import { providerOf, titleLooksBusy, cmdIsTurnInhibitor, sessionIdFrom, sessionHostsFromEnvironment, tmuxSocketFromEnvironment, parseTmuxPanes, parseTmuxClients, tmuxPaneForAncestors, linkRecentToLive, inferSessionIdsFromRecent, attachSessionTopics, localSessionSummary, cleanGeneratedSummary, activityCellIndex, parseExternalIpTrace, externalIpCacheFresh, frameSnapshot, parseJsonBounded, readRegularFileLimited, safePrompt, sessionPresentation, writePrivateStateFile, decodeProjectDir, dropPartialFirstLine, readHistoryTail, readRegularFileHead, rolloutSessionId, rolloutCwd, topicCacheHit, topicRetryBlocked, pruneTopicCache, reapStateTempFiles, parseGpuLine, parseDfRows, plausibleTimestamp, normalizeUsage, normalizeUsageLimit, ollamaHostIsLocal, topicRefinementAllowed, terminate, rateForModel, estimateValue, valueSummary, alignDailyTokens, localDayKey, loadPricing, todayValueEstimate, herdrSocketFromEnvironment, herdrClientPids, herdrWindowFor, boomuxClientShellId, boomuxWindowFor, backgroundDaemonKind, parseClaudeAgents, sessionStaleness, opencodeUsageFromRows, STALE_AFTER_MS, decodeBase32, grokBotLine, grokBotRow, grokBotAttention, attachGrokBotRoster, grokSessionUsage, usageModelBreakdown, windowMatchesProvider, hermesSessionByPid, validNetDevice, observationalGitCommand, observationalGitEnv, piUserText, piSessionIdFromName, cursorProjectPath, cursorUserText, cursorTimestamp, cursorTranscriptBusy, cursorIsWorker, cursorWorkspaceDir, cursorCurrentChat, sessionBusyState } from "./collector.ts";
+import { providerOf, titleLooksBusy, cmdIsTurnInhibitor, sessionIdFrom, sessionHostsFromEnvironment, tmuxSocketFromEnvironment, parseTmuxPanes, parseTmuxClients, tmuxPaneForAncestors, linkRecentToLive, inferSessionIdsFromRecent, attachSessionTopics, localSessionSummary, cleanGeneratedSummary, activityCellIndex, parseExternalIpTrace, externalIpCacheFresh, frameSnapshot, parseJsonBounded, readRegularFileLimited, safePrompt, sessionPresentation, writePrivateStateFile, decodeProjectDir, dropPartialFirstLine, readHistoryTail, readRegularFileHead, rolloutSessionId, rolloutCwd, topicCacheHit, topicRetryBlocked, pruneTopicCache, reapStateTempFiles, parseGpuLine, parseGpuLines, heavyGpuHolders, parseDfRows, plausibleTimestamp, normalizeUsage, normalizeUsageLimit, ollamaHostIsLocal, topicRefinementAllowed, terminate, rateForModel, estimateValue, valueSummary, alignDailyTokens, localDayKey, loadPricing, todayValueEstimate, herdrSocketFromEnvironment, herdrClientPids, herdrWindowFor, boomuxClientShellId, boomuxWindowFor, backgroundDaemonKind, parseClaudeAgents, sessionStaleness, opencodeUsageFromRows, STALE_AFTER_MS, decodeBase32, grokBotLine, grokBotRow, grokBotAttention, attachGrokBotRoster, grokSessionUsage, usageModelBreakdown, windowMatchesProvider, hermesSessionByPid, validNetDevice, observationalGitCommand, observationalGitEnv, piUserText, piSessionIdFromName, cursorProjectPath, cursorUserText, cursorTimestamp, cursorTranscriptBusy, cursorIsWorker, cursorWorkspaceDir, cursorCurrentChat, sessionBusyState } from "./collector.ts";
 import { sessionEventId } from "./notification-events.ts";
 
 const testRoot = mkdtempSync(join(tmpdir(), "infomarchy-test-"));
@@ -849,6 +849,23 @@ describe("machine parsers refuse garbage", () => {
     expect(parseGpuLine("x,y")).toBeNull();
     expect(parseGpuLine("GPU, NaN, 1, 2, 3")).toBeNull();
     expect(parseGpuLine("")).toBeNull();
+  });
+  test("every GPU gets a row; heavy's registry names the lane holding it", () => {
+    const rows = parseGpuLines("0, GPU-a, NVIDIA GeForce RTX 2070 SUPER, 19, 1468, 8192, 50\n1, GPU-b, NVIDIA GeForce RTX 2070, 0, 2, 8192, 34\n,,,,,,\nx");
+    expect(rows.map(r => [r.index, r.uuid, r.name, r.util, r.memUsed, r.memTotal, r.temp])).toEqual([
+      [0, "GPU-a", "NVIDIA GeForce RTX 2070 SUPER", 19, 1468 * 1048576, 8192 * 1048576, 50],
+      [1, "GPU-b", "NVIDIA GeForce RTX 2070", 0, 2 * 1048576, 8192 * 1048576, 34],
+    ]);
+    const now = 1_000_000;
+    const reg = [
+      { id: "recon_r31_gpu-bench-1", lane: "/q/recon_r31_gpu", gpu: "laptop:1", state: "running", heartbeat: now - 30 },
+      { id: "recon_x-old-2", lane: "/q/recon_x", gpu: "laptop:0", state: "running", heartbeat: now - 3600 },   // heavy died
+      { id: "recon_y-done-3", lane: "/q/recon_y", gpu: "laptop:0", state: "done", heartbeat: now },
+      { id: "recon_z-up-4", lane: "/q/recon_z", gpu: "upstairs:0", state: "detached", heartbeat: now - 9999 },
+      { id: "recon_w-cpu-5", lane: "/q/recon_w", gpu: null, state: "running", heartbeat: now },
+    ];
+    expect(heavyGpuHolders(reg, now)).toEqual({ "laptop:1": ["r31_gpu"] });
+    expect(heavyGpuHolders(reg, now, ["job-heavy-recon_z-up-4"])).toEqual({ "laptop:1": ["r31_gpu"], "upstairs:0": ["z"] });
   });
   test("df rows need numeric columns and an absolute mount", () => {
     expect(parseDfRows("Mounted on Size Used Avail\n/ 100 40 60\n/home 100 40 60\n/boot 10 3 7")).toEqual([

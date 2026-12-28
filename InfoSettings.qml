@@ -21,7 +21,9 @@ Item {
     { id: "changes", label: "CHANGES" },
     { id: "projects", label: "PROJECTS" },
     { id: "media", label: "MEDIA" },
-    { id: "gitea", label: "GITEA" }
+    { id: "gitea", label: "GITEA" },
+    { id: "upstairs", label: "UPSTAIRS MACHINE" },
+    { id: "procs", label: "PROCESSES" }
   ]
   property var sections: ({})
   property var attentionMuted: ({})
@@ -70,13 +72,16 @@ Item {
   property int privacyUnlockCount: 0
   readonly property int privacyUnlockNeeded: 3
   readonly property int privacyUnlockMs: 2000
-  property var rightOrder: ["usage", "localAi", "machine", "media"]
+  property var rightOrder: ["usage", "localAi", "machine", "upstairs", "media"]
   property var opsOrder: ["changes", "needs", "projects"]
 
   function normalizedRightOrder(value) {
-    var allowed = ["usage", "localAi", "machine", "media"], result = []
+    var allowed = ["usage", "localAi", "machine", "upstairs", "media"], result = []
     if (Array.isArray(value)) for (var i = 0; i < value.length; i++) if (allowed.indexOf(value[i]) >= 0 && result.indexOf(value[i]) < 0) result.push(value[i])
-    for (var j = 0; j < allowed.length; j++) if (result.indexOf(allowed[j]) < 0) result.push(allowed[j])
+    for (var j = 0; j < allowed.length; j++) if (result.indexOf(allowed[j]) < 0) {
+      var after = allowed[j] === "upstairs" ? result.indexOf("machine") : -1
+      if (after >= 0) result.splice(after + 1, 0, allowed[j]); else result.push(allowed[j])
+    }
     return result
   }
   function normalizedOpsOrder(value) {

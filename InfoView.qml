@@ -83,6 +83,26 @@ Item {
   Component.onDestruction: dropPreviews(null)
   property int keyboardSessionIndex: -1
   property string promptSearch: ""
+  // PROCESSES card sort column: "cpu" or "mem", as btop's header toggles it.
+  property string procSort: "cpu"
+  readonly property var procRows: {
+    var list = ((machine.procs || {}).list || []).slice()
+    var key = procSort
+    list.sort(function(a, b) { return key === "mem" ? (b.mem - a.mem) : ((b.cpu || 0) - (a.cpu || 0)) || (b.mem - a.mem) })
+    return list
+  }
+  readonly property var gpuProcRows: machine.gpuProcs || []
+  readonly property var cpuDetail: machine.cpuDetail || ({})
+  function tempText(c) { return c === null || c === undefined ? "—" : Math.round(c) + "°" }
+  function tempTone(c) { return c === null || c === undefined ? textFaint : c >= 90 ? desk.red : c >= 80 ? desk.yellow : desk.green }
+  function wattText(w) { return w === null || w === undefined ? "—" : Math.round(w) + "W" }
+  // nvtop's colours for a process's GPU use: graphics, compute, or both.
+  function gpuTypeTone(type) {
+    var t = String(type || "")
+    return t.indexOf("C") >= 0 && t.indexOf("G") >= 0 ? desk.yellow : t.indexOf("C") >= 0 ? desk.magenta : desk.cyan
+  }
+  function procCmd(cmd) { return privacyMode ? String(cmd || "").replace(/\/home\/[^/ ]+/g, "~") : String(cmd || "") }
+  readonly property int procRowH: Math.round(18 * Style.fontScale)
   property string expandedChangeKey: ""
   property string projectFilter: ""
   signal navigated()
@@ -125,6 +145,95 @@ Item {
   readonly property var ai: snap.ai || ({})
   readonly property var allSessions: ai.sessions || []
   readonly property var projects: ai.projects || []
+  // ---- SWARM BOARD (swarm-board.ts) -----------------------------------------
+  // Live agy swarms take over the LIVE AI SESSIONS slot; the sessions card
+  // comes back the moment none is live.
+  readonly property var swarmData: ai.swarms || ({})
+  readonly property var swarmLive: Array.isArray(swarmData.live) ? swarmData.live.slice(0, 2) : []
+  readonly property var swarmMore: Array.isArray(swarmData.more) ? swarmData.more : []
+  readonly property bool swarmBoardShown: view.sectionEnabled("sessions") && swarmLive.length > 0
+  readonly property var swarmOwnerPids: {
+    var out = {}
+    for (var i = 0; i < swarmLive.length; i++) if (swarmLive[i].sessionPid) out[swarmLive[i].sessionPid] = true
+    return out
+  }
+  // Everything the old card would have shown, minus the agy sessions that
+  // own a shown swarm (the panel already is that session).
+  readonly property var swarmOtherSessions: visibleSessions.filter(function(s) { return !(s && s.pid && swarmOwnerPids[s.pid]) })
+  function swarmSession(pid) {
+    if (!pid) return null
+    for (var i = 0; i < allSessions.length; i++) if (allSessions[i].pid === pid) return allSessions[i]
+    return null
+  }
+  function swarmGlyph(m) {
+    if (m.stale) return "●"
+    return ({ working: "●", review: "◐", waiting: "○", queued: "·", done: "✓", error: "✕" })[m.state] || "·"
+  }
+  function swarmStateColor(m) {
+    if (m.stale) return desk.yellow
+    return ({ working: desk.green, review: desk.yellow, waiting: textDim, queued: textFaint, done: textFaint, error: desk.red })[m.state] || textFaint
+  }
+  function swarmTagColor(tag) {
+    var t = String(tag || "")
+    return t === "done" ? desk.green : (t === "ready" || t === "interim") ? desk.yellow : t === "published" ? desk.cyan : t === "stall" ? desk.red : textDim
+  }
+  // Stable per-name colour from blue/cyan/magenta and their lighter forms;
+  // green, yellow and red stay reserved for status.
+  function swarmNameColor(name, role) {
+    if (role === "coordinator") return desk.themeForeground
+    var h = 0, s = String(name || "")
+    for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0
+    var base = [desk.blue, desk.cyan, desk.magenta][h % 3]
+    return (Math.floor(h / 3) % 2) ? Qt.lighter(base, 1.35) : base
+  }
+  function swarmText(s) { return privacyMode ? "" : String(s || "") }
+  // Roster rows for a panel that fits `budget` lines: thread headers go first,
+  // then the lowest-priority agents fold into the idle line as +N.
+  function swarmRows(swarm, budget) {
+    var members = swarm.members || [], threads = {}, ts = swarm.threads || []
+    for (var t = 0; t < ts.length; t++) threads[ts[t].id] = ts[t]
+    var rank = { error: 90, working: 80, review: 60, waiting: 50, queued: 30, done: 10 }
+    var keep = members.slice()
+    var folded = []
+    function build(withHeaders) {
+      var rows = [], last = null
+      for (var i = 0; i < keep.length; i++) {
+        var m = keep[i]
+        if (withHeaders && m.thread && m.thread !== last && threads[m.thread]) rows.push({ kind: "thread", thread: threads[m.thread] })
+        last = m.thread
+        rows.push({ kind: "member", m: m })
+      }
+      return rows
+    }
+    var rows = build(true)
+    if (rows.length > budget) rows = build(false)
+    while (keep.length > 1 && keep.length > Math.max(1, budget)) {
+      var lo = -1, loRank = 1e9
+      for (var k = keep.length - 1; k >= 0; k--) {
+        var r = keep[k].role === "coordinator" ? 1000 : (rank[keep[k].state] || 0) + (keep[k].stale ? 5 : 0)
+        if (r < loRank) { loRank = r; lo = k }
+      }
+      folded.push(keep[lo].name)
+      keep.splice(lo, 1)
+      rows = build(false)
+    }
+    return { rows: rows, folded: folded }
+  }
+  function swarmBar(done, total) {
+    var n = Math.max(0, Math.min(10, Number(total || 0))), d = total ? Math.round(Number(done || 0) / total * n) : 0
+    var s = ""
+    for (var i = 0; i < n; i++) s += i < d ? "▰" : "▱"
+    return s + " " + done + "/" + total
+  }
+  function swarmCounts(s) {
+    var c = s.counts || {}
+    var parts = [c.done + "/" + c.tasks + " done"]
+    if (c.working) parts.push(c.working + " working")
+    if (c.review) parts.push(c.review + " review")
+    if (c.error) parts.push(c.error + " error")
+    if (s.lastActivityAt) parts.push("last post " + desk.ago((s.posts && s.posts.length && s.posts[0].ts) || s.lastActivityAt))
+    return parts.join(" · ")
+  }
   readonly property var sessions: !projectFilter ? allSessions : allSessions.filter(function(item) { return projectMatches(item) })
   readonly property int sessionQuietMs: Math.max(0, Number(settings.sessionQuietMinutes || 0)) * 60000
   // Resolved per provider so groupQuietSessions stays a pure function of data.
@@ -428,7 +537,7 @@ Item {
     // topicAt is the roster's own updatedAt for a bot and the last prompt for a
     // terminal agent; idleSince and startedAt are the fallbacks for providers
     // that report neither.
-    return Number(session.topicAt || session.idleSince || session.startedAt || 0)
+    return Math.max(Number(session.activityAt || 0), Number(session.topicAt || session.idleSince || session.startedAt || 0))
   }
   function sessionIsQuiet(session, quietMs, now) {
     if (!session) return false
@@ -1062,6 +1171,28 @@ Item {
     PlainText { id: tl; anchors.centerIn: parent; width: Math.max(0, parent.width - Style.spacing.md * 2); text: parent.text; color: tone; font.family: view.mono; font.pixelSize: Style.font.caption; font.bold: true; elide: Text.ElideRight }
   }
 
+  // PROCESSES card column header; a sortKey makes it a sort toggle.
+  component ProcHeader: PlainText {
+    property string sortKey: ""
+    color: sortKey && view.procSort === sortKey ? view.desk.cyan : view.textFaint
+    font.family: view.mono; font.pixelSize: Style.font.caption; font.bold: true
+    MouseArea { anchors.fill: parent; enabled: view.interactive && parent.sortKey !== ""; cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor; onClicked: view.procSort = parent.sortKey }
+  }
+  // A cell-sized bar behind a number, the way btop draws its CPU column.
+  component ProcBar: Item {
+    property real fraction: 0
+    property color tone: view.desk.green
+    property string label: ""
+    implicitHeight: view.procRowH
+    Rectangle {
+      anchors { left: parent.left; right: barLabel.left; rightMargin: Style.spacing.sm; verticalCenter: parent.verticalCenter }
+      height: Math.max(3, Math.round(4 * Style.fontScale)); radius: height / 2
+      color: Util.alpha(view.desk.themeForeground, 0.08)
+      Rectangle { width: parent.width * Math.max(0, Math.min(1, fraction)); height: parent.height; radius: parent.radius; color: tone }
+    }
+    PlainText { id: barLabel; anchors { right: parent.right; verticalCenter: parent.verticalCenter } width: Math.round(42 * Style.fontScale); horizontalAlignment: Text.AlignRight; text: label; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.caption }
+  }
+
   // A labelled row in ABOUT that opens one of the plugin's own two addresses.
   component AboutLink: Rectangle {
     id: aboutLink
@@ -1181,10 +1312,360 @@ Item {
         Layout.maximumWidth: view.width - view.rightColumnWidth - view.gap * 5
         spacing: view.gap
 
+        // ---- swarm board: replaces LIVE AI SESSIONS while an agy swarm is live ----
+        Card {
+          id: swarmCard
+          Layout.fillWidth: true
+          visible: view.swarmBoardShown
+          title: "SWARM BOARD"
+          readonly property int capHeight: Math.round(Math.min(view.height * 0.30, 660 * Style.fontScale))
+          Layout.maximumHeight: capHeight
+          Layout.preferredHeight: Math.min(implicitHeight, capHeight)
+          hint: {
+            var working = 0, review = 0
+            for (var i = 0; i < view.swarmLive.length; i++) { working += (view.swarmLive[i].counts || {}).working || 0; review += (view.swarmLive[i].counts || {}).review || 0 }
+            var parts = [view.swarmLive.length + (view.swarmLive.length === 1 ? " swarm" : " swarms"), working + " working"]
+            if (review) parts.push(review + " in review")
+            if (view.swarmOtherSessions.length) parts.push("+" + view.swarmOtherSessions.length + (view.swarmOtherSessions.length === 1 ? " session" : " sessions"))
+            if (view.swarmMore.length) parts.push("+" + view.swarmMore.length + " more: " + view.swarmMore.map(function(x) { return x.title + " · " + x.working + " working" }).join(", "))
+            return parts.join(" · ") + " · left focus · right inspect"
+          }
+          Item {
+            id: swarmBoard
+            width: parent.width
+            height: parent.height
+            readonly property bool single: view.swarmLive.length === 1
+            readonly property int f22: Math.round(22 * Style.fontScale)
+            readonly property int f18: Math.round(18 * Style.fontScale)
+            readonly property int f15: Math.round(15 * Style.fontScale)
+            readonly property int lh32: Math.round(32 * Style.fontScale)
+            readonly property int lh28: Math.round(28 * Style.fontScale)
+            readonly property int lh22: Math.round(22 * Style.fontScale)
+            readonly property int panelGap: view.gap * 2
+            readonly property int chipsH: view.swarmOtherSessions.length ? lh22 + Style.spacing.sm : 0
+            readonly property int panelW: single ? width : Math.floor((width - panelGap) / 2)
+            readonly property int rosterTop: lh32 + lh22 + Style.spacing.sm
+            implicitHeight: {
+              var h = 0
+              for (var i = 0; i < view.swarmLive.length; i++) {
+                var s = view.swarmLive[i], rows = (s.members || []).length + (s.threads || []).length
+                var body = single ? Math.max(rows * lh28 + lh22, 12 * lh22) : rows * lh28 + lh22 + 3 * lh22 + Style.spacing.sm
+                h = Math.max(h, rosterTop + body)
+              }
+              return h + chipsH
+            }
+            Repeater {
+              model: view.swarmLive
+              delegate: Item {
+                id: swarmPanel
+                required property var modelData
+                required property int index
+                x: index * (swarmBoard.panelW + swarmBoard.panelGap)
+                width: swarmBoard.panelW
+                height: swarmBoard.height - swarmBoard.chipsH
+                clip: true
+                property string hoverText: ""
+                readonly property var session: view.swarmSession(modelData.sessionPid)
+                readonly property int rosterW: swarmBoard.single ? Math.floor(width * 0.58) : width
+                readonly property int postsH: swarmBoard.single ? 0 : 3 * swarmBoard.lh22 + Style.spacing.sm
+                readonly property int budget: Math.max(1, Math.floor((height - swarmBoard.rosterTop - swarmBoard.lh22 - postsH) / swarmBoard.lh28))
+                readonly property var layoutRows: view.swarmRows(modelData, budget)
+                readonly property var idleNames: layoutRows.folded
+                readonly property string idleLine: (idleNames.length ? "idle (" + idleNames.length + "): " + idleNames.join(", ") + "   " : "")
+                  + ((modelData.retired || []).length ? "retired (" + modelData.retired.length + "): " + modelData.retired.join(", ") : "")
+                // Below every row: a click anywhere on the panel focuses the
+                // swarm's agy session; the rows only take hover.
+                MouseArea {
+                  anchors.fill: parent
+                  enabled: view.interactive
+                  acceptedButtons: Qt.LeftButton | Qt.RightButton
+                  cursorShape: swarmPanel.session ? Qt.PointingHandCursor : Qt.ArrowCursor
+                  onClicked: function(mouse) {
+                    if (!swarmPanel.session) return
+                    if (mouse.button === Qt.RightButton) view.inspectedSession = swarmPanel.session
+                    else if (view.desk.focusSession(swarmPanel.session)) view.navigated()
+                  }
+                }
+                Rectangle {
+                  visible: !swarmBoard.single && swarmPanel.index > 0
+                  x: 0; width: 1; height: parent.height
+                  color: Util.alpha(view.desk.themeForeground, 0.10)
+                }
+                PlainText {
+                  id: swarmCountsText
+                  anchors { right: parent.right; top: parent.top }
+                  height: swarmBoard.lh32
+                  verticalAlignment: Text.AlignVCenter
+                  text: view.swarmCounts(swarmPanel.modelData)
+                  color: view.textDim; font.family: view.mono; font.pixelSize: swarmBoard.f15
+                }
+                PlainText {
+                  id: swarmStalled
+                  visible: swarmPanel.modelData.stalled === true
+                  anchors { right: swarmCountsText.left; rightMargin: Style.spacing.md; top: parent.top }
+                  width: visible ? implicitWidth : 0
+                  height: swarmBoard.lh32
+                  verticalAlignment: Text.AlignVCenter
+                  text: "STALLED"
+                  color: view.desk.red; font.family: view.mono; font.pixelSize: swarmBoard.f15; font.bold: true
+                }
+                PlainText {
+                  x: swarmBoard.single || swarmPanel.index === 0 ? 0 : swarmBoard.panelGap / 2
+                  anchors.top: parent.top
+                  width: swarmStalled.x - x - Style.spacing.md
+                  height: swarmBoard.lh32
+                  verticalAlignment: Text.AlignVCenter
+                  text: swarmPanel.modelData.title || ""
+                  color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: swarmBoard.f22; font.bold: true
+                  maximumLineCount: 1; elide: Text.ElideRight
+                }
+                PlainText {
+                  x: swarmBoard.single || swarmPanel.index === 0 ? 0 : swarmBoard.panelGap / 2
+                  y: swarmBoard.lh32
+                  width: parent.width - x
+                  height: swarmBoard.lh22
+                  verticalAlignment: Text.AlignVCenter
+                  text: view.swarmText(swarmPanel.modelData.goal)
+                  color: view.textDim; font.family: view.mono; font.pixelSize: swarmBoard.f15
+                  maximumLineCount: 1; elide: Text.ElideRight
+                }
+                // ---- roster ----
+                Item {
+                  id: swarmRoster
+                  x: swarmBoard.single || swarmPanel.index === 0 ? 0 : swarmBoard.panelGap / 2
+                  y: swarmBoard.rosterTop
+                  width: swarmPanel.rosterW - x
+                  height: swarmPanel.layoutRows.rows.length * swarmBoard.lh28
+                  readonly property int colGlyph: Math.round(22 * Style.fontScale)
+                  readonly property int colName: Math.round(250 * Style.fontScale)
+                  readonly property int colAge: Math.round(56 * Style.fontScale)
+                  readonly property int colTask: Math.floor((width - colGlyph - colName - colAge) * 0.42)
+                  Repeater {
+                    model: swarmPanel.layoutRows.rows
+                    delegate: Item {
+                      id: swarmRow
+                      required property var modelData
+                      required property int index
+                      readonly property bool header: modelData.kind === "thread"
+                      readonly property var m: modelData.m || ({})
+                      y: index * swarmBoard.lh28
+                      width: swarmRoster.width
+                      height: swarmBoard.lh28
+                      opacity: !header && m.state === "done" ? 0.55 : 1
+                      PlainText {
+                        visible: swarmRow.header
+                        width: parent.width - swarmRowBar.implicitWidth - Style.spacing.md; height: parent.height
+                        verticalAlignment: Text.AlignVCenter
+                        text: swarmRow.header ? swarmRow.modelData.thread.title : ""
+                        color: view.textDim; font.family: view.mono; font.pixelSize: swarmBoard.f18; font.bold: true
+                        maximumLineCount: 1; elide: Text.ElideRight
+                      }
+                      PlainText {
+                        id: swarmRowBar
+                        visible: swarmRow.header
+                        anchors.right: parent.right; height: parent.height
+                        verticalAlignment: Text.AlignVCenter
+                        text: swarmRow.header ? view.swarmBar(swarmRow.modelData.thread.done, swarmRow.modelData.thread.total) : ""
+                        color: swarmRow.header && swarmRow.modelData.thread.done >= swarmRow.modelData.thread.total ? view.desk.green : view.textDim
+                        font.family: view.mono; font.pixelSize: swarmBoard.f18
+                      }
+                      PlainText {
+                        visible: !swarmRow.header
+                        width: swarmRoster.colGlyph; height: parent.height
+                        verticalAlignment: Text.AlignVCenter
+                        text: swarmRow.header ? "" : view.swarmGlyph(swarmRow.m)
+                        color: swarmRow.header ? view.textFaint : view.swarmStateColor(swarmRow.m)
+                        font.family: view.mono; font.pixelSize: swarmBoard.f18
+                      }
+                      PlainText {
+                        visible: !swarmRow.header
+                        x: swarmRoster.colGlyph; width: swarmRoster.colName - Style.spacing.md; height: parent.height
+                        verticalAlignment: Text.AlignVCenter
+                        text: swarmRow.m.name || ""
+                        color: view.swarmNameColor(swarmRow.m.name, swarmRow.m.role)
+                        font.family: view.mono; font.pixelSize: swarmBoard.f18; font.bold: true
+                        maximumLineCount: 1; elide: Text.ElideRight
+                      }
+                      PlainText {
+                        visible: !swarmRow.header
+                        x: swarmRoster.colGlyph + swarmRoster.colName; width: swarmRoster.colTask - Style.spacing.md; height: parent.height
+                        verticalAlignment: Text.AlignVCenter
+                        text: view.swarmText(swarmRow.m.task)
+                        color: view.textDim; font.family: view.mono; font.pixelSize: swarmBoard.f18
+                        maximumLineCount: 1; elide: Text.ElideRight
+                      }
+                      PlainText {
+                        visible: !swarmRow.header
+                        x: swarmRoster.colGlyph + swarmRoster.colName + swarmRoster.colTask
+                        width: parent.width - x - swarmRoster.colAge - Style.spacing.sm; height: parent.height
+                        verticalAlignment: Text.AlignVCenter
+                        text: (swarmRow.m.tag ? "[" + swarmRow.m.tag + "] " : "") + view.swarmText(swarmRow.m.now)
+                        color: swarmRow.m.state === "working" ? view.desk.themeForeground : view.textDim
+                        font.family: view.mono; font.pixelSize: swarmBoard.f18
+                        maximumLineCount: 1; elide: Text.ElideRight
+                      }
+                      PlainText {
+                        visible: !swarmRow.header
+                        anchors.right: parent.right; width: swarmRoster.colAge; height: parent.height
+                        verticalAlignment: Text.AlignVCenter; horizontalAlignment: Text.AlignRight
+                        text: swarmRow.m.activeAt ? view.desk.ago(swarmRow.m.activeAt) : ""
+                        color: swarmRow.m.stale ? view.desk.yellow : view.textFaint
+                        font.family: view.mono; font.pixelSize: swarmBoard.f15
+                      }
+                      MouseArea {
+                        anchors.fill: parent
+                        enabled: view.interactive && !swarmRow.header
+                        hoverEnabled: true
+                        acceptedButtons: Qt.NoButton
+                        readonly property string detail: swarmRow.header ? "" : (swarmRow.m.name + " · " + swarmRow.m.state + (swarmRow.m.stale ? " (silent >10m)" : "") + (swarmRow.m.lastPostSeq ? " · last post #" + swarmRow.m.lastPostSeq : "")
+                          + "\ntask: " + view.swarmText(swarmRow.m.task) + "\nnow: " + (swarmRow.m.tag ? "[" + swarmRow.m.tag + "] " : "") + view.swarmText(swarmRow.m.now))
+                        onContainsMouseChanged: {
+                          if (containsMouse) swarmPanel.hoverText = detail
+                          else if (swarmPanel.hoverText === detail) swarmPanel.hoverText = ""
+                        }
+                      }
+                    }
+                  }
+                }
+                PlainText {
+                  id: swarmIdle
+                  visible: text !== ""
+                  x: swarmRoster.x
+                  y: swarmRoster.y + swarmRoster.height
+                  width: swarmRoster.width
+                  height: swarmBoard.lh22
+                  verticalAlignment: Text.AlignVCenter
+                  text: swarmPanel.idleLine
+                  color: view.textFaint; font.family: view.mono; font.pixelSize: swarmBoard.f15
+                  maximumLineCount: 1; elide: Text.ElideRight
+                }
+                // ---- posts / hover message pane ----
+                Item {
+                  id: swarmPostsArea
+                  x: swarmBoard.single ? swarmPanel.rosterW + swarmBoard.panelGap : swarmRoster.x
+                  y: swarmBoard.single ? swarmBoard.rosterTop : swarmIdle.y + (swarmIdle.visible ? swarmBoard.lh22 : 0) + Style.spacing.sm
+                  width: swarmPanel.width - x
+                  height: swarmPanel.height - y
+                  clip: true
+                  Rectangle {
+                    visible: swarmBoard.single
+                    x: -swarmBoard.panelGap / 2; width: 1; height: parent.height
+                    color: Util.alpha(view.desk.themeForeground, 0.10)
+                  }
+                  Repeater {
+                    model: swarmPanel.hoverText ? [] : (swarmPanel.modelData.posts || []).slice(0, Math.max(0, Math.floor(swarmPostsArea.height / swarmBoard.lh22)))
+                    delegate: Item {
+                      id: swarmPost
+                      required property var modelData
+                      required property int index
+                      y: index * swarmBoard.lh22
+                      width: swarmPostsArea.width
+                      height: swarmBoard.lh22
+                      readonly property string full: "#" + modelData.seq + " " + modelData.agent + (modelData.to ? " → " + modelData.to : "") + (modelData.tag ? " [" + modelData.tag + "]" : "") + "\n" + view.swarmText(modelData.text)
+                      PlainText {
+                        id: swarmPostMeta
+                        height: parent.height; verticalAlignment: Text.AlignVCenter
+                        text: "#" + swarmPost.modelData.seq + " " + (swarmPost.modelData.ts ? Qt.formatTime(new Date(swarmPost.modelData.ts), "hh:mm") : "")
+                        color: view.textFaint; font.family: view.mono; font.pixelSize: swarmBoard.f15
+                      }
+                      PlainText {
+                        id: swarmPostWho
+                        x: swarmPostMeta.implicitWidth + Style.spacing.md
+                        width: Math.min(implicitWidth, Math.round(260 * Style.fontScale)); height: parent.height; verticalAlignment: Text.AlignVCenter
+                        text: swarmPost.modelData.agent
+                        color: view.swarmNameColor(swarmPost.modelData.agent, swarmPost.modelData.agent === "coordinator" ? "coordinator" : "")
+                        font.family: view.mono; font.pixelSize: swarmBoard.f15; font.bold: true
+                        maximumLineCount: 1; elide: Text.ElideRight
+                      }
+                      PlainText {
+                        id: swarmPostTo
+                        x: swarmPostWho.x + swarmPostWho.width + (text ? Style.spacing.md : 0)
+                        width: Math.min(implicitWidth, Math.round(220 * Style.fontScale)); height: parent.height; verticalAlignment: Text.AlignVCenter
+                        text: swarmPost.modelData.to ? "→ " + swarmPost.modelData.to : ""
+                        color: view.textDim; font.family: view.mono; font.pixelSize: swarmBoard.f15
+                        maximumLineCount: 1; elide: Text.ElideRight
+                      }
+                      PlainText {
+                        id: swarmPostTag
+                        x: swarmPostTo.x + swarmPostTo.width + (text ? Style.spacing.sm : 0)
+                        height: parent.height; verticalAlignment: Text.AlignVCenter
+                        text: swarmPost.modelData.tag ? "[" + swarmPost.modelData.tag + "]" : ""
+                        color: view.swarmTagColor(swarmPost.modelData.tag); font.family: view.mono; font.pixelSize: swarmBoard.f15
+                      }
+                      PlainText {
+                        x: swarmPostTag.x + swarmPostTag.implicitWidth + Style.spacing.sm
+                        width: Math.max(0, parent.width - x); height: parent.height; verticalAlignment: Text.AlignVCenter
+                        text: view.swarmText(swarmPost.modelData.text)
+                        color: view.textDim; font.family: view.mono; font.pixelSize: swarmBoard.f15
+                        maximumLineCount: 1; elide: Text.ElideRight
+                      }
+                      MouseArea {
+                        anchors.fill: parent
+                        enabled: view.interactive
+                        hoverEnabled: true
+                        acceptedButtons: Qt.NoButton
+                        onContainsMouseChanged: {
+                          if (containsMouse) swarmPanel.hoverText = swarmPost.full
+                          else if (swarmPanel.hoverText === swarmPost.full) swarmPanel.hoverText = ""
+                        }
+                      }
+                    }
+                  }
+                  PlainText {
+                    visible: swarmPanel.hoverText !== ""
+                    width: parent.width
+                    height: parent.height
+                    text: swarmPanel.hoverText
+                    wrapMode: Text.Wrap
+                    maximumLineCount: Math.max(3, Math.floor(parent.height / swarmBoard.lh22))
+                    elide: Text.ElideRight
+                    lineHeightMode: Text.FixedHeight; lineHeight: swarmBoard.lh22
+                    color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: swarmBoard.f15
+                  }
+                }
+              }
+            }
+            // ---- every other live session, one clipped chip row ----
+            Item {
+              visible: swarmBoard.chipsH > 0
+              anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+              height: swarmBoard.lh22
+              clip: true
+              Row {
+                spacing: Math.round(28 * Style.fontScale)
+                Repeater {
+                  model: view.swarmOtherSessions
+                  delegate: PlainText {
+                    id: swarmChip
+                    required property var modelData
+                    height: swarmBoard.lh22; verticalAlignment: Text.AlignVCenter
+                    readonly property bool busy: modelData.busy === true
+                    text: (busy ? "● " : "○ ") + view.desk.providerLabel(modelData.provider) + " · " + (modelData.project || "")
+                      + (view.displayTopic(modelData.topic) ? " · " + view.displayTopic(modelData.topic) : "")
+                      + (modelData.activityAt ? " · " + view.desk.ago(modelData.activityAt) : "")
+                    color: busy ? view.desk.providerColor(modelData.provider) : view.textDim
+                    font.family: view.mono; font.pixelSize: swarmBoard.f15
+                    MouseArea {
+                      anchors.fill: parent
+                      enabled: view.interactive
+                      acceptedButtons: Qt.LeftButton | Qt.RightButton
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: function(mouse) {
+                        if (mouse.button === Qt.RightButton) view.inspectedSession = swarmChip.modelData.grouped ? (swarmChip.modelData.owner || null) : swarmChip.modelData
+                        else if (view.desk.focusSession(swarmChip.modelData)) view.navigated()
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
         // ---- live sessions ----
         Card {
           Layout.fillWidth: true
-          visible: view.sectionEnabled("sessions")
+          visible: view.sectionEnabled("sessions") && !view.swarmBoardShown
           title: "LIVE AI SESSIONS"
           // Under a project filter `sessions` is a subset, so reporting its
           // length alone told the desk "1 running" while 24 were. A dashboard
@@ -1375,7 +1856,7 @@ Item {
                       font.pixelSize: Style.font.caption
                     }
                   }
-                  PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; text: sc.modelData.project || "/"; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.subtitle; elide: Text.ElideMiddle }
+                  PlainText { Layout.fillWidth: true; Layout.minimumWidth: 0; text: (sc.modelData.project || "/") + " · " + (sc.modelData.model || "model unknown"); color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.subtitle; elide: Text.ElideMiddle }
                   PlainText {
                     id: topicLine
                     readonly property string shown: view.displayTopic(sc.modelData.topic)
@@ -1819,6 +2300,7 @@ Item {
         Card {
           Layout.fillWidth: true
           Layout.fillHeight: true
+          Layout.preferredHeight: 1
           Layout.minimumHeight: Math.round(150 * Style.fontScale)
           visible: view.sectionEnabled("recent")
           title: "RECENT TASKS · WHAT GOT ASKED"
@@ -1983,6 +2465,216 @@ Item {
             color: view.textFaint
             font.family: view.mono
             font.pixelSize: Style.font.bodySmall
+          }
+        }
+
+        // ---- processes: btop's proc box beside nvtop's GPU process list ----
+        Card {
+          id: procCard
+          Layout.fillWidth: true
+          Layout.fillHeight: true
+          Layout.preferredHeight: 1
+          Layout.minimumHeight: Math.round(150 * Style.fontScale)
+          visible: view.sectionEnabled("procs")
+          title: "PROCESSES · BTOP + NVTOP"
+          hint: ((view.machine.procs || {}).total || 0) + " procs · " + ((view.machine.procs || {}).threads || 0) + " threads · click CPU%/MEM to sort"
+          clip: true
+          readonly property int colPid: Math.round(56 * Style.fontScale)
+          readonly property int colName: Math.round(110 * Style.fontScale)
+          readonly property int colUser: Math.round(64 * Style.fontScale)
+          readonly property int colThr: Math.round(34 * Style.fontScale)
+          readonly property int colMem: Math.round(62 * Style.fontScale)
+          readonly property int colCpu: Math.round(110 * Style.fontScale)
+          readonly property int colType: Math.round(46 * Style.fontScale)
+          readonly property int colGpu: Math.round(26 * Style.fontScale)
+          readonly property int colSm: Math.round(90 * Style.fontScale)
+          RowLayout {
+            anchors.fill: parent
+            spacing: Style.spacing.xl
+            // ---- btop: every process, by CPU or resident memory ----
+            ColumnLayout {
+              Layout.fillWidth: true
+              Layout.fillHeight: true
+              Layout.preferredWidth: 3
+              Layout.minimumWidth: 0
+              spacing: Style.spacing.xs
+              // ---- btop's CPU box: package line, one cell per thread, fans ----
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: Style.spacing.lg
+                PlainText { text: "CPU"; color: view.desk.cyan; font.family: view.mono; font.pixelSize: Style.font.caption; font.bold: true }
+                PlainText { text: "PKG " + view.tempText(view.cpuDetail.pkgTemp) + (view.cpuDetail.tempCrit ? "/" + Math.round(view.cpuDetail.tempCrit) + "°" : ""); color: view.tempTone(view.cpuDetail.pkgTemp); font.family: view.mono; font.pixelSize: Style.font.caption; font.bold: true }
+                PlainText { text: view.cpuDetail.power ? (view.wattText(view.cpuDetail.power.package) + " pkg · " + view.wattText(view.cpuDetail.power.cores) + " cores") : "power —"; color: view.cpuDetail.power ? view.desk.themeForeground : view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+                PlainText { text: view.cpuDetail.mhzAvg ? (view.cpuDetail.mhzAvg / 1000).toFixed(2) + " GHz avg · " + (view.cpuDetail.mhzMax / 1000).toFixed(2) + " max" : "—"; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.caption }
+                Repeater { model: view.cpuDetail.volts || []; delegate: PlainText { required property var modelData; text: modelData.label + " " + modelData.v.toFixed(3) + "V"; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.caption } }
+                Repeater { model: view.cpuDetail.boardTemps || []; delegate: PlainText { required property var modelData; text: modelData.label + " " + view.tempText(modelData.c); color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption } }
+                PlainText { text: "load " + (((view.machine.cpu || {}).load) || []).map(function(v) { return Number(v).toFixed(2) }).join(" "); color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption }
+                Item { Layout.fillWidth: true }
+                PlainText { text: view.cpuDetail.governor || ""; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+              }
+              Flow {
+                id: coreFlow
+                Layout.fillWidth: true
+                spacing: Style.spacing.sm
+                readonly property int columns: Math.max(1, Math.min(10, (view.cpuDetail.threads || []).length))
+                readonly property int cellWidth: Math.floor((width - spacing * (columns - 1)) / columns)
+                Repeater {
+                  model: view.cpuDetail.threads || []
+                  delegate: Item {
+                    id: cc
+                    required property var modelData
+                    width: coreFlow.cellWidth
+                    height: view.procRowH
+                    PlainText { id: ccLabel; anchors { left: parent.left; verticalCenter: parent.verticalCenter } text: "C" + cc.modelData.id; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption; width: Math.round(24 * Style.fontScale) }
+                    Rectangle {
+                      anchors { left: ccLabel.right; right: ccValue.left; rightMargin: Style.spacing.xs; verticalCenter: parent.verticalCenter }
+                      height: Math.max(3, Math.round(4 * Style.fontScale)); radius: height / 2
+                      color: Util.alpha(view.desk.themeForeground, 0.08)
+                      Rectangle { width: parent.width * Math.max(0, Math.min(1, (cc.modelData.pct || 0) / 100)); height: parent.height; radius: parent.radius; color: (cc.modelData.pct || 0) > 90 ? view.desk.red : (cc.modelData.pct || 0) > 50 ? view.desk.yellow : view.desk.green }
+                    }
+                    PlainText {
+                      id: ccValue
+                      anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                      text: (cc.modelData.pct === null || cc.modelData.pct === undefined ? "—" : Math.round(cc.modelData.pct) + "%") + " " + view.tempText(cc.modelData.temp)
+                      color: view.tempTone(cc.modelData.temp)
+                      font.family: view.mono; font.pixelSize: Style.font.caption
+                    }
+                  }
+                }
+              }
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: Style.spacing.lg
+                visible: (view.cpuDetail.fans || []).length > 0
+                PlainText { text: "FANS"; color: view.desk.cyan; font.family: view.mono; font.pixelSize: Style.font.caption; font.bold: true }
+                Repeater {
+                  model: view.cpuDetail.fans || []
+                  delegate: PlainText { required property var modelData; text: modelData.label + " " + modelData.rpm + " rpm" + (modelData.pwmPct !== null && modelData.pwmPct !== undefined ? " · " + modelData.pwmPct + "%" : ""); color: modelData.pwmPct >= 100 ? view.desk.yellow : view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.caption }
+                }
+                Item { Layout.fillWidth: true }
+                PlainText { visible: !view.cpuDetail.power; text: "power: RAPL needs read access"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+              }
+              Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Util.alpha(view.desk.themeForeground, 0.10) }
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: Style.spacing.md
+                ProcHeader { text: "PID"; Layout.preferredWidth: procCard.colPid; horizontalAlignment: Text.AlignRight }
+                ProcHeader { text: "PROGRAM"; Layout.preferredWidth: procCard.colName }
+                ProcHeader { text: "COMMAND"; Layout.fillWidth: true; Layout.minimumWidth: 0 }
+                ProcHeader { text: "THR"; Layout.preferredWidth: procCard.colThr; horizontalAlignment: Text.AlignRight }
+                ProcHeader { text: "USER"; Layout.preferredWidth: procCard.colUser }
+                ProcHeader { text: "MEM" + (view.procSort === "mem" ? "▾" : ""); sortKey: "mem"; Layout.preferredWidth: procCard.colMem; horizontalAlignment: Text.AlignRight }
+                ProcHeader { text: "CPU%" + (view.procSort === "cpu" ? "▾" : ""); sortKey: "cpu"; Layout.preferredWidth: procCard.colCpu; horizontalAlignment: Text.AlignRight }
+              }
+              ListView {
+                id: procList
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                interactive: view.interactive
+                boundsBehavior: Flickable.StopAtBounds
+                model: view.procRows
+                delegate: RowLayout {
+                  id: pr
+                  required property var modelData
+                  readonly property real cores: Math.max(1, ((view.machine.cpu || {}).cores) || 1)
+                  width: procList.width
+                  height: view.procRowH
+                  spacing: Style.spacing.md
+                  PlainText { text: pr.modelData.pid; Layout.preferredWidth: procCard.colPid; horizontalAlignment: Text.AlignRight; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+                  PlainText { text: pr.modelData.name; Layout.preferredWidth: procCard.colName; elide: Text.ElideRight; color: pr.modelData.state === "R" ? view.desk.green : view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.caption; font.bold: pr.modelData.state === "R" }
+                  PlainText { text: view.procCmd(pr.modelData.cmd); Layout.fillWidth: true; Layout.minimumWidth: 0; elide: Text.ElideRight; color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption }
+                  PlainText { text: pr.modelData.threads; Layout.preferredWidth: procCard.colThr; horizontalAlignment: Text.AlignRight; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+                  PlainText { text: view.privacyMode ? "—" : pr.modelData.user; Layout.preferredWidth: procCard.colUser; elide: Text.ElideRight; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+                  PlainText { text: view.desk.bytes(pr.modelData.mem); Layout.preferredWidth: procCard.colMem; horizontalAlignment: Text.AlignRight; color: pr.modelData.memPct > 10 ? view.desk.yellow : view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.caption }
+                  // 100% is one core, like btop; the bar is scaled to the whole machine.
+                  ProcBar {
+                    Layout.preferredWidth: procCard.colCpu
+                    label: pr.modelData.cpu === null || pr.modelData.cpu === undefined ? "—" : Number(pr.modelData.cpu).toFixed(1)
+                    fraction: (pr.modelData.cpu || 0) / 100 / Math.min(pr.cores, 4)
+                    tone: (pr.modelData.cpu || 0) > 90 ? view.desk.red : (pr.modelData.cpu || 0) > 30 ? view.desk.yellow : view.desk.green
+                  }
+                }
+              }
+            }
+            Rectangle { Layout.fillHeight: true; implicitWidth: 1; color: Util.alpha(view.desk.themeForeground, 0.10) }
+            // ---- nvtop: what is on each GPU, and whether it draws or computes ----
+            ColumnLayout {
+              Layout.fillWidth: true
+              Layout.fillHeight: true
+              Layout.preferredWidth: 2
+              Layout.minimumWidth: 0
+              spacing: Style.spacing.xs
+              Repeater {
+                model: view.machine.gpus || []
+                delegate: Meter {
+                  required property var modelData
+                  Layout.fillWidth: true
+                  readonly property var mine: view.gpuProcRows.filter(function(p) { return p.gpu === modelData.index })
+                  label: "GPU" + modelData.index + " · " + mine.filter(function(p) { return p.type.indexOf("G") >= 0 }).length + " gfx · " + mine.filter(function(p) { return p.type.indexOf("C") >= 0 }).length + " compute"
+                  value: modelData.util + "% · " + view.desk.bytes(modelData.memUsed) + "/" + view.desk.bytes(modelData.memTotal) + " · " + modelData.temp + "°" + (modelData.power !== null && modelData.power !== undefined ? " · " + Math.round(modelData.power) + "/" + Math.round(modelData.powerLimit || 0) + "W" : "") + (modelData.fan !== null && modelData.fan !== undefined ? " · fan " + modelData.fan + "%" : "") + (modelData.mhz ? " · " + modelData.mhz + "MHz" : "")
+                  fraction: modelData.util / 100
+                  tone: modelData.util > 85 ? view.desk.red : view.desk.magenta
+                }
+              }
+              RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: Style.spacing.xs
+                spacing: Style.spacing.md
+                ProcHeader { text: "GPU"; Layout.preferredWidth: procCard.colGpu }
+                ProcHeader { text: "PID"; Layout.preferredWidth: procCard.colPid; horizontalAlignment: Text.AlignRight }
+                ProcHeader { text: "TYPE"; Layout.preferredWidth: procCard.colType }
+                ProcHeader { text: "PROGRAM"; Layout.fillWidth: true; Layout.minimumWidth: 0 }
+                ProcHeader { text: "VRAM"; Layout.preferredWidth: procCard.colMem; horizontalAlignment: Text.AlignRight }
+                ProcHeader { text: "SM%"; Layout.preferredWidth: procCard.colSm; horizontalAlignment: Text.AlignRight }
+              }
+              ListView {
+                id: gpuProcList
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                interactive: view.interactive
+                boundsBehavior: Flickable.StopAtBounds
+                model: view.gpuProcRows
+                delegate: RowLayout {
+                  id: gr
+                  required property var modelData
+                  readonly property color tone: view.gpuTypeTone(modelData.type)
+                  width: gpuProcList.width
+                  height: view.procRowH
+                  spacing: Style.spacing.md
+                  PlainText { text: gr.modelData.gpu; Layout.preferredWidth: procCard.colGpu; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+                  PlainText { text: gr.modelData.pid; Layout.preferredWidth: procCard.colPid; horizontalAlignment: Text.AlignRight; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+                  Item {
+                    Layout.preferredWidth: procCard.colType
+                    implicitHeight: view.procRowH
+                    Tag { anchors.verticalCenter: parent.verticalCenter; text: gr.modelData.type === "G" ? "GFX" : gr.modelData.type === "C" ? "CMP" : gr.modelData.type; tone: gr.tone }
+                  }
+                  PlainText { text: gr.modelData.name + "  " + view.procCmd(gr.modelData.cmd || "").replace(/^\S+\s*/, ""); Layout.fillWidth: true; Layout.minimumWidth: 0; elide: Text.ElideRight; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.caption }
+                  PlainText { text: gr.modelData.vram === null || gr.modelData.vram === undefined ? "—" : view.desk.bytes(gr.modelData.vram); Layout.preferredWidth: procCard.colMem; horizontalAlignment: Text.AlignRight; color: view.desk.themeForeground; font.family: view.mono; font.pixelSize: Style.font.caption }
+                  ProcBar {
+                    Layout.preferredWidth: procCard.colSm
+                    label: gr.modelData.sm === null || gr.modelData.sm === undefined ? "—" : gr.modelData.sm + "%"
+                    fraction: (gr.modelData.sm || 0) / 100
+                    tone: gr.tone
+                  }
+                }
+              }
+              PlainText {
+                visible: view.gpuProcRows.length === 0
+                text: (view.machine.gpus || []).length ? "no GPU processes" : "no NVIDIA GPU"
+                color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.bodySmall
+              }
+              RowLayout {
+                spacing: Style.spacing.md
+                Tag { text: "GFX"; tone: view.desk.cyan }
+                PlainText { text: "graphics"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+                Tag { text: "CMP"; tone: view.desk.magenta }
+                PlainText { text: "compute"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+                Tag { text: "C+G"; tone: view.desk.yellow }
+                PlainText { text: "both"; color: view.textFaint; font.family: view.mono; font.pixelSize: Style.font.caption }
+              }
+            }
           }
         }
       }
@@ -2415,6 +3107,11 @@ Item {
             rowSpacing: Style.spacing.sm
             Meter { Layout.fillWidth: true; Layout.preferredWidth: 1; label: "CPU"; value: view.desk.pct(mc.cpu.pct) + " · " + ((mc.cpu.load || [0])[0] || 0).toFixed(2) + (view.machine.temp ? " · " + Math.round(view.machine.temp) + "°" : ""); fraction: (mc.cpu.pct || 0) / 100; tone: (mc.cpu.pct || 0) > 85 ? view.desk.red : view.desk.blue }
             Meter { Layout.fillWidth: true; Layout.preferredWidth: 1; label: "RAM"; value: view.desk.bytes(mc.mem.used) + "/" + view.desk.bytes(mc.mem.total) + " · " + view.desk.pct(mc.mem.pct); fraction: (mc.mem.pct || 0) / 100; tone: (mc.mem.pct || 0) > 90 ? view.desk.red : view.desk.green }
+            // One row per GPU: util · VRAM · temp · the lane heavy gave it to (free = none).
+            Repeater {
+              model: view.machine.gpus || []
+              delegate: Meter { required property var modelData; Layout.fillWidth: true; Layout.preferredWidth: 1; label: "GPU" + modelData.index + " " + String(modelData.name).replace(/NVIDIA |GeForce |RTX /g, ""); value: modelData.util + "% · " + view.desk.bytes(modelData.memUsed) + "/" + view.desk.bytes(modelData.memTotal) + " · " + modelData.temp + "° · " + (modelData.holder || "free"); fraction: modelData.memUsed / Math.max(1, modelData.memTotal); tone: modelData.holder ? view.desk.magenta : view.desk.green }
+            }
             Repeater {
               model: mc.disks.slice(0, 2)
               delegate: Meter { required property var modelData; Layout.fillWidth: true; Layout.preferredWidth: 1; label: "DISK " + view.displayPath(modelData.mount); value: view.desk.bytes(modelData.used) + "/" + view.desk.bytes(modelData.size) + " · " + view.desk.pct(modelData.pct); fraction: (modelData.pct || 0) / 100; tone: (modelData.pct || 0) > 90 ? view.desk.red : view.desk.yellow }
@@ -2444,6 +3141,80 @@ Item {
               PlainText { text: "⇄ " + (mc.ping.ok ? mc.ping.ms.toFixed(0) + " ms" : "timeout"); color: !mc.ping.ok ? view.desk.red : mc.ping.ms > 80 ? view.desk.yellow : view.desk.green; font.family: view.mono; font.pixelSize: Style.font.caption; font.bold: true }
               Item { Layout.fillWidth: true }
               PlainText { visible: !!mc.bat; text: mc.bat ? "BAT " + mc.bat.pct + "% " + String(mc.bat.status || "").toLowerCase() : ""; color: mc.bat && mc.bat.pct < 20 && mc.bat.status !== "Charging" ? view.desk.red : view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption }
+            }
+          }
+        }
+        Card {
+          id: upCard
+          Layout.row: view.settings.rightIndex("upstairs")
+          Layout.column: 0
+          Layout.fillWidth: true
+          visible: view.sectionEnabled("upstairs")
+          moveId: "upstairs"
+          draggable: true
+          title: "UPSTAIRS MACHINE"
+          readonly property var u: view.desk.upstairs || ({})
+          readonly property var s: u.stats || ({})
+          readonly property var g: s.gpu || null
+          readonly property var wm: s.wslMem || ({})
+          readonly property var wn: s.winMem || ({})
+          readonly property var dk: s.disk || ({})
+          readonly property bool stale: { var tick = view.desk.snap; return !s.ts || (Date.now() / 1000 - s.ts) > 20 }
+          readonly property bool up: !!u.online && !!u.ssh && !stale
+          function frac(a, b) { return up && b ? Number(a || 0) / Math.max(1, Number(b)) : 0 }
+          hint: !u.ts ? "no data" : up ? "compute@upstairs · up " + view.desk.dur(s.uptime) : (u.error || (stale ? "stale" : "offline"))
+          GridLayout {
+            width: parent.width
+            columns: 2
+            columnSpacing: Style.spacing.lg
+            rowSpacing: Style.spacing.sm
+            Meter { Layout.fillWidth: true; Layout.preferredWidth: 1; label: "WIN CPU"; value: upCard.up ? view.desk.pct(upCard.s.winCpuPct) + " · " + ((upCard.s.load || [0])[0] || 0).toFixed(2) + " · " + (upCard.s.threads || 0) + "t" : "—"; fraction: upCard.up ? (upCard.s.winCpuPct || 0) / 100 : 0; tone: (upCard.s.winCpuPct || 0) > 85 ? view.desk.red : view.desk.blue }
+            Meter { Layout.fillWidth: true; Layout.preferredWidth: 1; label: "WSL RAM"; value: upCard.up ? view.desk.bytes(upCard.wm.used) + "/" + view.desk.bytes(upCard.wm.total) + " · " + view.desk.pct(100 * upCard.frac(upCard.wm.used, upCard.wm.total)) : "—"; fraction: upCard.frac(upCard.wm.used, upCard.wm.total); tone: upCard.frac(upCard.wm.used, upCard.wm.total) > 0.9 ? view.desk.red : view.desk.green }
+            Meter { Layout.fillWidth: true; Layout.preferredWidth: 1; label: "DISK /"; value: upCard.up ? view.desk.bytes(upCard.dk.used) + "/" + view.desk.bytes(upCard.dk.total) + " · " + view.desk.pct(100 * upCard.frac(upCard.dk.used, upCard.dk.total)) : "—"; fraction: upCard.frac(upCard.dk.used, upCard.dk.total); tone: upCard.frac(upCard.dk.used, upCard.dk.total) > 0.9 ? view.desk.red : view.desk.yellow }
+            Meter { Layout.fillWidth: true; Layout.preferredWidth: 1; label: upCard.g ? "GPU " + String(upCard.g.name).replace(/NVIDIA |GeForce /g, "") : "GPU"; value: upCard.up && upCard.g ? upCard.g.util + "% · " + view.desk.bytes(upCard.g.memUsed) + "/" + view.desk.bytes(upCard.g.memTotal) + " · " + upCard.g.temp + "° · " + (upCard.s.game ? "his game" : (upCard.g.holder || "free")) : "—"; fraction: upCard.up && upCard.g ? upCard.g.util / 100 : 0; tone: upCard.g && upCard.g.temp > 80 ? view.desk.red : view.desk.magenta }
+            RowLayout {
+              Layout.columnSpan: 2
+              Layout.fillWidth: true
+              spacing: Style.spacing.md
+              PlainText { text: upCard.up ? "● ONLINE" : "● " + (upCard.u.online && upCard.stale ? "STALE" : "OFFLINE"); color: upCard.up ? view.desk.green : view.desk.red; font.family: view.mono; font.pixelSize: Style.font.caption; font.bold: true }
+              PlainText { visible: upCard.up && upCard.u.pingMs !== undefined; text: (upCard.u.link || "") + " ⇄ " + Number(upCard.u.pingMs || 0).toFixed(0) + " ms"; color: upCard.u.link === "direct" ? view.desk.green : view.desk.yellow; font.family: view.mono; font.pixelSize: Style.font.caption }
+              PlainText { visible: !view.privacyMode && !!upCard.u.ip; text: "TS " + (upCard.u.ip || ""); color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption }
+              Item { Layout.fillWidth: true }
+              PlainText { visible: upCard.up && !!upCard.wn.total; text: "WIN RAM " + view.desk.bytes(upCard.wn.used) + "/" + view.desk.bytes(upCard.wn.total) + " · " + view.desk.pct(100 * upCard.frac(upCard.wn.used, upCard.wn.total)); color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption }
+            }
+            RowLayout {
+              Layout.columnSpan: 2
+              Layout.fillWidth: true
+              spacing: Style.spacing.md
+              PlainText { visible: upCard.up; text: upCard.s.game === null ? "GAME UNKNOWN" : (upCard.s.game ? "GAMING · " + upCard.s.game : "FREE · no game"); color: upCard.s.game ? view.desk.red : view.desk.green; font.family: view.mono; font.pixelSize: Style.font.caption; font.bold: true }
+              PlainText { visible: upCard.up; text: "jobs " + ((upCard.s.jobs || []).length) + (upCard.s.paused ? " · PAUSED" : ""); color: upCard.s.paused ? view.desk.yellow : view.desk.cyan; font.family: view.mono; font.pixelSize: Style.font.caption }
+              PlainText { visible: upCard.up; text: "guard " + (upCard.s.guard ? "on" : "off") + (upCard.s.guardBlind ? " · tasklist failing" : ""); color: upCard.s.guard ? view.textDim : view.desk.yellow; font.family: view.mono; font.pixelSize: Style.font.caption }
+              Item { Layout.fillWidth: true }
+              PlainText { visible: upCard.up; text: "wsl " + view.desk.pct(upCard.s.wslCpuPct); color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption }
+            }
+            PlainText {
+              Layout.columnSpan: 2
+              Layout.fillWidth: true
+              text: "CPU CAP " + (upCard.up && upCard.s.cpuCap ? (upCard.s.cpuCap.threads === null ? "unlimited" : upCard.s.cpuCap.threads + "/" + upCard.s.threads + " threads") : "— (unavailable)")
+              color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption
+            }
+            PlainText {
+              Layout.columnSpan: 2
+              Layout.fillWidth: true
+              text: "CPU TEMP " + (upCard.up && upCard.s.temps && upCard.s.temps.ok && typeof upCard.s.temps.cpu_package_c === "number" ? upCard.s.temps.cpu_package_c + "°C" : "— (unavailable)") + " · temp guard " + (upCard.s.tempGuard || "unknown")
+              color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption
+            }
+            Repeater {
+              model: upCard.up ? (upCard.s.jobStats || []) : []
+              delegate: PlainText {
+                id: upstairsJob
+                required property var modelData
+                Layout.columnSpan: 2
+                Layout.fillWidth: true
+                text: upstairsJob.modelData.session + " → " + upstairsJob.modelData.lane + " · cpu " + view.desk.pct(upstairsJob.modelData.cpuPct) + " · rss " + view.desk.bytes(upstairsJob.modelData.rss) + " · " + upstairsJob.modelData.processes + " proc"
+                color: view.textDim; font.family: view.mono; font.pixelSize: Style.font.caption
+                elide: Text.ElideMiddle
+              }
             }
           }
         }

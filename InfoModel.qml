@@ -9,7 +9,7 @@ import qs.Commons
 Item {
   id: root
 
-  property int refreshMs: 4000
+  property int refreshMs: 3000
   property bool active: true
   property var snap: ({})
   property bool ready: false
@@ -110,6 +110,22 @@ Item {
   }
   // The theme dir is a symlink swap; watching the file alone can miss it.
   // Color.* changes when the shell learns about a new theme → re-read.
+  // Upstairs overflow-compute box, written every 3 s by the
+  // upstairs-stats.service user unit (~/.local/share/upstairs-stats/poller.py).
+  property var upstairs: ({})
+  FileView {
+    id: upstairsFile
+    path: (Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state")) + "/infomarchy/upstairs.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      try { root.upstairs = JSON.parse(text()) || ({}) } catch (e) { }
+    }
+  }
+  // The poller replaces the file atomically every ~3 s; a rename can drop the
+  // inotify watch, so also re-read on a timer.
+  Timer { interval: 3000; running: true; repeat: true; onTriggered: upstairsFile.reload() }
   Connections {
     target: Color
     function onAccentChanged() { colorsFile.reload() }
@@ -266,51 +282,17 @@ Item {
     }
   }
 
-  // --- file watching -------------------------------------------------------
-  // Watch data sources that change on demand. The collector fires when a
-  // watched file changes, not on a fixed timer — zero CPU when idle.
-  // The 250ms debounce coalesces bursts (e.g. agent writes JSON then WAL).
-  // FileView watches single files only — never directories, which causes
-  // "Not a file" errors in a tight loop.
-  FileView {
-    path: "/home/j_kro/.hermes/state.db"
-    watchChanges: true
-    printErrors: false
-    onFileChanged: debounceTimer.restart()
-  }
-  FileView {
-    path: "/home/j_kro/.local/state/infomarchy/dashboard.json"
-    watchChanges: true
-    printErrors: false
-    onFileChanged: debounceTimer.restart()
-  }
-  FileView {
-    path: "/home/j_kro/.hermes/state.db-wal"
-    watchChanges: true
-    printErrors: false
-    onFileChanged: debounceTimer.restart()
-  }
-
-  // --- debounce timer ------------------------------------------------------
-  // Coalesces rapid file changes so a single agent update does not spawn
-  // 5 collector runs (JSON write + SQLite WAL + prev file). Pure QML Timer —
-  // no setTimeout, which does not exist in the QML JS sandbox.
+  // Live sessions come from /proc, window titles, and CPU counters. None of
+  // those write a file this model can watch, so a one-shot collect goes stale
+  // the moment an agent starts or finishes. Poll for as long as the model is
+  // active. Infomarchy.qml sets 3s while the desk is visible and 16s while it
+  // is hidden; the overlay sets 3s. A collect still in flight is skipped.
   Timer {
-    id: debounceTimer
-    interval: 250
-    repeat: false
-    onTriggered: root.refresh()
-  }
-
-  // --- initial refresh -----------------------------------------------------
-  // One shot after shell start, so the desk populates without waiting for a
-  // file change. A 750ms delay lets other plugins' initial bursts settle.
-  // Only fires when the dashboard is visible (root.active === true).
-  Timer {
-    id: initialTimer
-    interval: 750
-    repeat: false
+    id: pollTimer
+    interval: Math.max(1000, root.refreshMs)
     running: root.active
+    repeat: true
+    triggeredOnStart: true
     onTriggered: root.refresh()
   }
 

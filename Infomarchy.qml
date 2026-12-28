@@ -47,7 +47,7 @@ Scope {
   // while hidden if alerts are on; stop entirely only when they are off too.
   InfoModel {
     id: infoModel
-    refreshMs: dashboardSettings.dashboardVisible ? 4000 : 16000
+    refreshMs: dashboardSettings.dashboardVisible ? 3000 : 16000
     demoMode: root.demoMode
     ollamaHost: dashboardSettings.ollamaHost
     active: dashboardSettings.ready && (dashboardSettings.dashboardVisible || dashboardSettings.notificationsEnabled)
@@ -123,6 +123,7 @@ Scope {
   Connections {
     target: dashboardSettings
     function onReadyChanged() { if (dashboardSettings.ready) root.dispatchNotifications() }
+    function onDashboardVisibleChanged() { if (dashboardSettings.dashboardVisible) infoModel.refresh() }
   }
 
   function applyThemePayload(colorsB64, shellB64) {
@@ -215,6 +216,7 @@ Scope {
   IpcHandler {
     target: "infomarchy"
     function refresh(): void { infoModel.refresh() }
+    function sessionsSnapshot(): string { return JSON.stringify({ ts: infoModel.snap.ts, sessions: (infoModel.snap.ai || {}).sessions || [], visibleSessions: root.deskView ? root.deskView.visibleSessions : null, swarms: (infoModel.snap.ai || {}).swarms || null, quietMinutes: dashboardSettings.sessionQuietMinutes, upstairs: infoModel.upstairs }) }
     function setWallpaperOpacity(v: string): void { var n = Number(v); if (isFinite(n)) root.wallpaperOpacity = Math.max(0, Math.min(1, n)) }
     function setDashboardVisible(v: string): void { dashboardSettings.setDashboardVisible(["1", "true", "on", "yes"].indexOf(String(v).toLowerCase()) >= 0) }
     function toggleDashboard(): void { dashboardSettings.toggleDashboardVisible() }

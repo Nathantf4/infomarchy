@@ -32,7 +32,7 @@ const CEILINGS: Record<string, number> = {
   // folded into that merge: qmllint cannot resolve a view-scoped function, so
   // each call site of displayTopic reads as a missing property, exactly like
   // the displayTitle calls already counted here.
-  "InfoView.qml": 511,
+  "InfoView.qml": 663, // +36: PROCESSES CPU box (per-thread cells, temps, fans, power), same kinds; +93: PROCESSES card (btop proc box + nvtop GPU procs) — unqualified view reads from its inline components and Style.font.caption, same kinds as below; +7: temp/job/cap rows (3 Style.font.caption, 4 outer view bindings); +4: per-GPU rows (r31_gpu, 4 view.desk reads in the delegate, as in the disk rows)
   "Overlay.qml": 29,
   "WaveWallpaper.qml": 0,
 };
