@@ -140,12 +140,12 @@ fn codex_session_directories_cached(
         } else {
             let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let id = rollout_session_id(fname);
-            let parsed = if id.is_empty() {
+            if id.is_empty() || sig.len == 0 {
+                cache.insert(path, CachedCodexRollout { sig, rollout: None });
                 None
-            } else {
-                let head = read_regular_file_head(&path, 4096).unwrap_or_default();
+            } else if let Some(head) = read_regular_file_head(&path, 4096) {
                 let cwd = rollout_cwd(&head);
-                if cwd.is_empty() {
+                let parsed = if cwd.is_empty() {
                     None
                 } else {
                     let short = home_relative(&cwd, &home_str);
@@ -155,10 +155,14 @@ fn codex_session_directories_cached(
                         .and_then(|m| parse_iso_ms(m.as_str()))
                         .unwrap_or(0);
                     Some((id, CodexRollout { path: path.clone(), cwd: short, started_at }))
-                }
-            };
-            cache.insert(path, CachedCodexRollout { sig, rollout: parsed.clone() });
-            parsed
+                };
+                cache.insert(path, CachedCodexRollout { sig, rollout: parsed.clone() });
+                parsed
+            } else {
+                // Read failed (permission/transient I/O): keep prior cached rollout
+                // with its old sig so the next tick retries.
+                cache.get(&path).and_then(|hit| hit.rollout.clone())
+            }
         };
         if let Some((id, rollout)) = entry
             && !dirs.contains_key(&id)
@@ -172,8 +176,8 @@ fn codex_session_directories_cached(
     (dirs, rollouts)
 }
 
-fn parse_codex_history_file(path: &Path) -> (u64, Vec<CachedRawRow>) {
-    let hist = read_history_tail(path, MAX_FILE_BYTES).unwrap_or_default();
+fn parse_codex_history_file(path: &Path) -> Option<(u64, Vec<CachedRawRow>)> {
+    let hist = read_history_tail(path, MAX_FILE_BYTES)?;
     let mut prompts = 0_u64;
     let mut entries = Vec::new();
     for line in hist.split('\n').filter(|l| !l.is_empty()) {
@@ -190,11 +194,11 @@ fn parse_codex_history_file(path: &Path) -> (u64, Vec<CachedRawRow>) {
         let text = e.get("text").and_then(|v| v.as_str()).unwrap_or("");
         entries.push(CachedRawRow { ts, session: raw_sid.to_owned(), text: safe_prompt(text) });
     }
-    (prompts, entries)
+    Some((prompts, entries))
 }
 
-fn parse_codex_index_file(path: &Path) -> (Vec<CodexThread>, u64) {
-    let index_txt = read_regular_file_limited(path, MAX_FILE_BYTES, 75).unwrap_or_default();
+fn parse_codex_index_file(path: &Path) -> Option<(Vec<CodexThread>, u64)> {
+    let index_txt = read_regular_file_limited(path, MAX_FILE_BYTES, 75)?;
     let mut threads = Vec::new();
     for line in index_txt.split('\n').filter(|l| !l.is_empty()) {
         let Some(e) = parse_json_bounded_depth(line, 2048, 12) else {
@@ -211,7 +215,7 @@ fn parse_codex_index_file(path: &Path) -> (Vec<CodexThread>, u64) {
     threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
     let thread_count = threads.len() as u64;
     threads.truncate(8);
-    (threads, thread_count)
+    Some((threads, thread_count))
 }
 
 /// Read Codex history, rollouts, and session index from `base` (uncached).
@@ -244,11 +248,14 @@ fn read_from_cached(
                 .filter(|c| c.path == hist_path && c.sig == sig);
             if let Some(c) = hit {
                 (c.prompts, c.rows.clone())
-            } else {
-                let (p, rows) = parse_codex_history_file(&hist_path);
+            } else if let Some((p, rows)) = parse_codex_history_file(&hist_path) {
                 state.codex_hist =
                     Some(CachedCodexHist { path: hist_path, sig, prompts: p, rows: rows.clone() });
                 (p, rows)
+            } else if let Some(prev) = state.codex_hist.as_ref().filter(|c| c.path == hist_path) {
+                (prev.prompts, prev.rows.clone())
+            } else {
+                (0, Vec::new())
             }
         }
         None => {
@@ -285,8 +292,7 @@ fn read_from_cached(
                 .filter(|c| c.path == idx_path && c.sig == sig);
             if let Some(c) = hit {
                 (c.threads.clone(), c.thread_count)
-            } else {
-                let (threads, thread_count) = parse_codex_index_file(&idx_path);
+            } else if let Some((threads, thread_count)) = parse_codex_index_file(&idx_path) {
                 state.codex_index = Some(CachedCodexIndex {
                     path: idx_path,
                     sig,
@@ -294,6 +300,10 @@ fn read_from_cached(
                     thread_count,
                 });
                 (threads, thread_count)
+            } else if let Some(prev) = state.codex_index.as_ref().filter(|c| c.path == idx_path) {
+                (prev.threads.clone(), prev.thread_count)
+            } else {
+                (Vec::new(), 0)
             }
         }
         None => {
@@ -400,5 +410,74 @@ mod tests {
         assert_eq!(out.recent.len(), 1);
         assert_eq!(out.recent[0].project, "~/Code/atlas");
         assert!(out.codex_rollouts.contains_key(id));
+    }
+
+    // Round 2 P1: unreadable rollout / history / index files must not be cached as empty.
+    #[test]
+    fn codex_unreadable_files_are_not_cached_and_recover_when_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_788_500_000_000_i64;
+        let ctx = CollectContext::for_home(dir.path().to_path_buf(), now);
+        let base = dir.path().join(".codex");
+        let sess_dir = base.join("sessions/2026/10/15");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let id = "11111111-2222-3333-4444-555555555555";
+        let work = dir.path().join("Code/atlas");
+        let rollout_path = sess_dir.join(format!("rollout-2026-10-15T00-00-00-{id}.jsonl"));
+        let hist_path = base.join("history.jsonl");
+        let idx_path = base.join("session_index.jsonl");
+
+        std::fs::write(
+            &rollout_path,
+            format!(
+                "{{\"timestamp\":\"2026-10-15T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"{}\"}}}}\n",
+                work.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &hist_path,
+            serde_json::json!({"ts": (now - 10_000) / 1000, "text": "recover me", "session_id": id})
+                .to_string()
+                + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &idx_path,
+            serde_json::json!({"id": id, "thread_name": "Recovered thread", "updated_at": "2026-10-15T01:00:00Z"})
+                .to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        for p in [&rollout_path, &hist_path, &idx_path] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        let mut state = HistoryState::default();
+        let blocked = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(blocked.providers.codex.prompts, Some(0));
+        assert_eq!(blocked.providers.codex.thread_count, Some(0));
+        assert!(blocked.codex_rollouts.is_empty());
+        assert!(state.codex_hist.is_none());
+        assert!(state.codex_index.is_none());
+        assert!(state.codex_rollouts.is_empty());
+
+        for p in [&rollout_path, &hist_path, &idx_path] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // File content/mtime unchanged; next tick must read and cache real data.
+        let recovered = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(recovered.providers.codex.prompts, Some(1));
+        assert_eq!(recovered.providers.codex.thread_count, Some(1));
+        assert_eq!(recovered.recent.len(), 1);
+        assert_eq!(recovered.recent[0].text, "recover me");
+        assert_eq!(recovered.recent[0].project, "~/Code/atlas");
+        assert!(recovered.codex_rollouts.contains_key(id));
     }
 }

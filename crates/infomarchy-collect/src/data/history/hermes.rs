@@ -71,22 +71,23 @@ fn replay_hermes(cached: &CachedSqliteHistory, ctx: &CollectContext, out: &mut H
 fn query_hermes_db(
     path: &Path,
     ctx: &CollectContext,
-) -> Option<(Vec<i64>, Vec<CachedPrompt>, u64, u64)> {
+) -> rusqlite::Result<(Vec<i64>, Vec<CachedPrompt>, u64, u64)> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let db = Connection::open_with_flags(path, flags).ok()?;
+    let db = Connection::open_with_flags(path, flags)?;
     let _ = db.busy_timeout(Duration::from_millis(250));
 
     let mut count_timestamps = Vec::new();
-    if let Ok(mut stmt) = db.prepare(
-        "SELECT m.timestamp AS timestamp FROM messages m
-           JOIN sessions s ON s.id = m.session_id
-          WHERE m.role = 'user' AND ifnull(m.active, 1) = 1 AND m.timestamp IS NOT NULL
-            AND ifnull(s.archived, 0) = 0 AND ifnull(s.hidden, 0) = 0
-            AND ifnull(s.source, '') NOT IN ('cron')
-          ORDER BY m.id DESC LIMIT 4000",
-    ) && let Ok(mut rows) = stmt.query([])
     {
-        while let Ok(Some(row)) = rows.next() {
+        let mut stmt = db.prepare(
+            "SELECT m.timestamp AS timestamp FROM messages m
+               JOIN sessions s ON s.id = m.session_id
+              WHERE m.role = 'user' AND ifnull(m.active, 1) = 1 AND m.timestamp IS NOT NULL
+                AND ifnull(s.archived, 0) = 0 AND ifnull(s.hidden, 0) = 0
+                AND ifnull(s.source, '') NOT IN ('cron')
+              ORDER BY m.id DESC LIMIT 4000",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
             let Ok(raw) = row.get::<_, f64>(0) else {
                 continue;
             };
@@ -100,20 +101,22 @@ fn query_hermes_db(
     let mut prompts = 0_u64;
     let mut session_ids = HashSet::new();
     let mut recent = Vec::new();
-    if let Ok(mut stmt) = db.prepare(
-        "SELECT m.timestamp AS ts, substr(m.content, 1, 280) AS text,
-                s.id AS session, s.cwd AS project
-           FROM messages m
-           JOIN sessions s ON s.id = m.session_id
-          WHERE m.role = 'user' AND ifnull(m.active, 1) = 1
-            AND ifnull(s.archived, 0) = 0 AND ifnull(s.hidden, 0) = 0
-            AND ifnull(s.source, '') NOT IN ('cron')
-          ORDER BY m.id DESC
-          LIMIT 2000",
-    ) && let Ok(mut rows) = stmt.query([])
     {
-        // P1-6: skip individual undecodable rows instead of aborting the loop.
-        while let Ok(Some(row)) = rows.next() {
+        let mut stmt = db.prepare(
+            "SELECT m.timestamp AS ts, substr(m.content, 1, 280) AS text,
+                    s.id AS session, s.cwd AS project
+               FROM messages m
+               JOIN sessions s ON s.id = m.session_id
+              WHERE m.role = 'user' AND ifnull(m.active, 1) = 1
+                AND ifnull(s.archived, 0) = 0 AND ifnull(s.hidden, 0) = 0
+                AND ifnull(s.source, '') NOT IN ('cron')
+              ORDER BY m.id DESC
+              LIMIT 2000",
+        )?;
+        let mut rows = stmt.query([])?;
+        // P1-6: skip individual undecodable rows instead of aborting the loop,
+        // while propagating SQLite lock/step errors via `rows.next()?`.
+        while let Some(row) = rows.next()? {
             let Ok(raw_ts) = row.get::<_, f64>(0) else {
                 continue;
             };
@@ -145,7 +148,7 @@ fn query_hermes_db(
         }
     }
 
-    Some((count_timestamps, recent, prompts, session_ids.len() as u64))
+    Ok((count_timestamps, recent, prompts, session_ids.len() as u64))
 }
 
 /// Read Hermes SQLite `state.db` from `base` and fold into `out` (uncached).
@@ -155,7 +158,7 @@ pub fn read_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput) {
         out.providers.hermes = ProviderHistory { present: false, ..Default::default() };
         return;
     }
-    let Some((count_timestamps, recent, prompts, sessions)) = query_hermes_db(&path, ctx) else {
+    let Ok((count_timestamps, recent, prompts, sessions)) = query_hermes_db(&path, ctx) else {
         out.providers.hermes = ProviderHistory {
             present: true,
             prompts: Some(0),
@@ -194,27 +197,37 @@ pub fn read(ctx: &CollectContext, state: &mut HistoryState, out: &mut HistoryOut
         replay_hermes(cached, ctx, out);
         return;
     }
-    let Some((count_timestamps, recent, prompts, sessions)) = query_hermes_db(&path, ctx) else {
-        state.hermes = None;
-        out.providers.hermes = ProviderHistory {
-            present: true,
-            prompts: Some(0),
-            sessions: Some(0),
-            ..Default::default()
-        };
-        return;
-    };
-    let entry = CachedSqliteHistory {
-        path,
-        sig,
-        start7: 0,
-        count_timestamps,
-        recent,
-        prompts,
-        sessions,
-    };
-    replay_hermes(&entry, ctx, out);
-    state.hermes = Some(entry);
+    match query_hermes_db(&path, ctx) {
+        Ok((count_timestamps, recent, prompts, sessions)) => {
+            let entry = CachedSqliteHistory {
+                path,
+                sig,
+                start7: 0,
+                count_timestamps,
+                recent,
+                prompts,
+                sessions,
+            };
+            replay_hermes(&entry, ctx, out);
+            state.hermes = Some(entry);
+        }
+        Err(_) => {
+            // Do NOT cache failed/locked reads; preserve prior cached entry (with
+            // its old sig) so the next tick retries once the lock clears.
+            if let Some(ref cached) = state.hermes
+                && cached.path == path
+            {
+                replay_hermes(cached, ctx, out);
+            } else {
+                out.providers.hermes = ProviderHistory {
+                    present: true,
+                    prompts: Some(0),
+                    sessions: Some(0),
+                    ..Default::default()
+                };
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -329,5 +342,72 @@ mod tests {
         let out2 = super::super::collect_history(&ctx, &mut state);
         assert_eq!(out2.recent.len(), 1);
         assert_eq!(out2.recent[0].text, "good prompt");
+    }
+
+    // Round 2 P1: locked SQLite DB must not cache empty/partial results and must
+    // preserve prior cached entries until unlocked.
+    #[test]
+    fn hermes_locked_db_does_not_cache_empty_and_recovers_on_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_788_500_000_000_i64;
+        let ctx = CollectContext::for_home(dir.path().to_path_buf(), now);
+        let hdir = dir.path().join(".hermes");
+        std::fs::create_dir_all(&hdir).unwrap();
+        let db_path = hdir.join("state.db");
+        let t1 = (now - 120_000) as f64 / 1000.0;
+        let t2 = (now - 60_000) as f64 / 1000.0;
+
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE sessions (id TEXT, source TEXT, title TEXT, cwd TEXT, last_activity_at REAL, archived INT, hidden INT);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL, active INT);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sessions VALUES ('hermes_sess_0001', 'cli', 's1', '/tmp/proj', ?1, 0, 0)",
+            rusqlite::params![t1],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES (1, 'hermes_sess_0001', 'user', 'first prompt', ?1, 1)",
+            rusqlite::params![t1],
+        )
+        .unwrap();
+
+        // Hold an exclusive lock on the DB so read queries fail with SQLITE_BUSY.
+        db.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        let mut state = HistoryState::default();
+        let locked_out = super::super::collect_history(&ctx, &mut state);
+        assert!(locked_out.providers.hermes.present);
+        assert_eq!(locked_out.recent.len(), 0);
+        assert!(state.hermes.is_none(), "locked read must not cache empty rows");
+
+        // Unlock without modifying the DB file (FileSig unchanged) -> next tick must recover!
+        db.execute_batch("ROLLBACK;").unwrap();
+        let recovered = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(recovered.providers.hermes.prompts, Some(1));
+        assert_eq!(recovered.recent.len(), 1);
+        assert_eq!(recovered.recent[0].text, "first prompt");
+        assert!(state.hermes.is_some());
+
+        // Commit a second row (changes DB sig), then re-lock before next tick.
+        db.execute(
+            "INSERT INTO messages VALUES (2, 'hermes_sess_0001', 'user', 'second prompt', ?1, 1)",
+            rusqlite::params![t2],
+        )
+        .unwrap();
+        db.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        let locked_warm = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(locked_warm.recent.len(), 1, "prior cached rows must be preserved on lock");
+        assert_eq!(locked_warm.recent[0].text, "first prompt");
+
+        db.execute_batch("ROLLBACK;").unwrap();
+        drop(db);
+        let final_out = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(final_out.providers.hermes.prompts, Some(2));
+        assert_eq!(final_out.recent.len(), 2);
+        assert_eq!(final_out.recent[0].text, "second prompt");
     }
 }

@@ -12,12 +12,16 @@
 //! Owned by **ui-shell**.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use iced::window::Id;
 use iced_layershell::reexport::{Anchor, KeyboardInteractivity, Layer, NewLayerShellSettings, OutputOption};
 use infomarchy_actions::hyprland::Monitor;
 
 pub const OVERLAY_NAMESPACE: &str = "infomarchy-overlay";
+/// Hard deadline on `hyprctl` subprocesses so a hung compositor query can never
+/// stall overlay opening or desk updates (`P2` #76).
+pub const HYPRCTL_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Result of one `hyprctl -j monitors` (+ optional `hyprctl -j workspaces`) poll.
 #[derive(Debug, Clone, Default)]
@@ -271,13 +275,11 @@ pub fn parse_fullscreen_monitors(ws_json: &str, monitor_ws: &[(String, i32)]) ->
 }
 
 /// Query Hyprland monitors, DPMS sleep, session lock, and (when awake & unlocked)
-/// fullscreen workspaces in at most two lightweight `hyprctl` calls.
+/// fullscreen workspaces in at most two bounded `hyprctl` calls (`HYPRCTL_TIMEOUT`).
 pub async fn query_monitor_snapshot() -> MonitorSnapshot {
-    let Ok(out) = tokio::process::Command::new("hyprctl")
-        .args(["-j", "monitors"])
-        .output()
-        .await
-    else {
+    let mut mon_cmd = tokio::process::Command::new("hyprctl");
+    mon_cmd.args(["-j", "monitors"]).kill_on_drop(true);
+    let Ok(Ok(out)) = tokio::time::timeout(HYPRCTL_TIMEOUT, mon_cmd.output()).await else {
         return MonitorSnapshot::default();
     };
     if !out.status.success() {
@@ -286,15 +288,15 @@ pub async fn query_monitor_snapshot() -> MonitorSnapshot {
     let text = String::from_utf8_lossy(&out.stdout);
     let (mut snap, ws_pairs) = parse_monitors_json(&text);
     // Skip workspace query when displays are asleep or locked — saves a subprocess!
-    if !snap.all_monitors_asleep && !snap.session_locked && !ws_pairs.is_empty()
-        && let Ok(ws_out) = tokio::process::Command::new("hyprctl")
-            .args(["-j", "workspaces"])
-            .output()
-            .await
-        && ws_out.status.success()
-    {
-        let ws_text = String::from_utf8_lossy(&ws_out.stdout);
-        snap.fullscreen_monitors = parse_fullscreen_monitors(&ws_text, &ws_pairs);
+    if !snap.all_monitors_asleep && !snap.session_locked && !ws_pairs.is_empty() {
+        let mut ws_cmd = tokio::process::Command::new("hyprctl");
+        ws_cmd.args(["-j", "workspaces"]).kill_on_drop(true);
+        if let Ok(Ok(ws_out)) = tokio::time::timeout(HYPRCTL_TIMEOUT, ws_cmd.output()).await
+            && ws_out.status.success()
+        {
+            let ws_text = String::from_utf8_lossy(&ws_out.stdout);
+            snap.fullscreen_monitors = parse_fullscreen_monitors(&ws_text, &ws_pairs);
+        }
     }
     snap
 }
@@ -324,11 +326,9 @@ pub fn parse_hymission_stage_state(raw: &str) -> HashMap<String, f32> {
 /// hymission is absent or returns empty/invalid output so the caller can stop
 /// polling and stay at ~0 % idle CPU).
 pub async fn query_hymission_stage() -> Option<HashMap<String, f32>> {
-    let out = tokio::process::Command::new("hyprctl")
-        .arg("hymission-stage-state")
-        .output()
-        .await
-        .ok()?;
+    let mut cmd = tokio::process::Command::new("hyprctl");
+    cmd.arg("hymission-stage-state").kill_on_drop(true);
+    let out = tokio::time::timeout(HYPRCTL_TIMEOUT, cmd.output()).await.ok()?.ok()?;
     if !out.status.success() {
         return None;
     }

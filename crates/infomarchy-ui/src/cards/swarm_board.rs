@@ -13,8 +13,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use iced::border::Radius;
 use iced::widget::{column, container, mouse_area, row, space, text};
-use iced::{mouse, Alignment, Element, Length};
+use iced::{mouse, Alignment, Border, Element, Length, Padding};
 use infomarchy_core::session::AiSession;
 use infomarchy_core::swarm::{MemberState, Swarm, SwarmBoardState, SwarmMember, SwarmPost, SwarmThread, SHOWN_SWARMS};
 use infomarchy_core::theme::{spacing, Rgba};
@@ -216,18 +217,54 @@ pub fn swarm_glyph(m: &SwarmMember) -> &'static str {
     }
 }
 
-/// Font size for the state glyph so `◐` (U+25D0, which draws ~30% smaller than
-/// `●` U+25CF in JetBrainsMono Nerd Font) renders visually matched to `●`.
-pub fn swarm_glyph_size(m: &SwarmMember, base_px: f32) -> f32 {
-    if !m.stale && m.state == MemberState::Review {
-        (base_px * 1.45).round()
-    } else {
-        base_px
-    }
+/// Font size for text state glyphs (all rendered at uniform `base_px` so baselines align).
+/// Review (`◐`) uses a centered geometric half-filled circle widget matching `●`.
+pub fn swarm_glyph_size(_m: &SwarmMember, base_px: f32) -> f32 {
+    base_px
+}
+
+/// Geometric half-filled circle (`◐`) matching `●`'s visual diameter (~9 px at fs=1)
+/// and centered cleanly on the row without font-baseline drift.
+fn review_glyph_dot<'a, M: 'a>(tone: Rgba, fs: f32) -> Element<'a, M> {
+    let diameter = (9.0 * fs).round().max(6.0);
+    let r = diameter / 2.0;
+    let half_w = (diameter / 2.0).ceil();
+    let stroke = (1.4 * fs).max(1.0);
+    let col = color(tone);
+    let left_half = container(space().width(half_w).height(diameter)).style(move |_t| {
+        container::Style {
+            background: Some(col.into()),
+            border: Border {
+                radius: Radius { top_left: r, top_right: 0.0, bottom_right: 0.0, bottom_left: r },
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    });
+    container(left_half)
+        .width(Length::Fixed(diameter))
+        .height(Length::Fixed(diameter))
+        .clip(true)
+        .style(move |_t| container::Style {
+            border: Border { color: col, width: stroke, radius: r.into() },
+            ..Default::default()
+        })
+        .into()
+}
+
+/// Compact counts string preserving `"last post Xs"` on narrow/portrait panels
+/// (`"20/27 · 5w · 2r · last post 1m"`).
+fn compact_counts_text(counts: &str) -> String {
+    counts
+        .replace(" done", "")
+        .replace(" working", "w")
+        .replace(" review", "r")
+        .replace(" error", "e")
 }
 
 /// Fit swarm panel title and right-aligned counts into `panel_w` on a single
-/// line so counts never wrap onto the goal line on narrow/portrait outputs.
+/// line so counts never wrap onto the goal line and `"last post Xs"` stays
+/// visible on portrait outputs (DP-1 1440px).
 pub fn fit_header_texts(
     title: &str,
     counts: &str,
@@ -237,17 +274,55 @@ pub fn fit_header_texts(
     f15: f32,
     md: f32,
 ) -> (String, String) {
+    let fs = (f15 / 15.0).max(0.5);
     let stalled_w = if stalled { "STALLED".len() as f32 * f15 * ADVANCE_EM + md } else { 0.0 };
     let avail = (panel_w - stalled_w - md).max(40.0);
+    let min_title_w = (100.0 * fs).min(panel_w * 0.28).max(48.0);
     let counts_w = counts.chars().count() as f32 * f15 * ADVANCE_EM;
-    let min_title_w = (panel_w * 0.34).min(180.0 * (f15 / 15.0).max(0.5)).max(48.0);
+
+    // 1. Wide/normal panels (and portrait with short counts): keep full counts verbatim.
     if avail - counts_w >= min_title_w {
         let title_w = (avail - counts_w - f22 * ADVANCE_EM * 0.5).max(40.0);
-        (elide_right(title, title_w, f22), counts.to_owned())
-    } else {
-        let title_w = (avail * 0.42).max(40.0);
-        let counts_budget = (avail - title_w - md).max(32.0);
-        (elide_right(title, title_w, f22), elide_right(counts, counts_budget, f15))
+        return (elide_right(title, title_w, f22), counts.to_owned());
+    }
+
+    // 2. Portrait panels with long counts: shorten stat labels while keeping `last post Xs` intact.
+    let compact = compact_counts_text(counts);
+    let compact_w = compact.chars().count() as f32 * f15 * ADVANCE_EM;
+    if avail - compact_w >= min_title_w {
+        let title_w = (avail - compact_w - f22 * ADVANCE_EM * 0.5).max(40.0);
+        return (elide_right(title, title_w, f22), compact);
+    }
+
+    // 3. Ultra-narrow displays (e.g. 640×480 DP-2): elide both cleanly.
+    let title_w = (avail * 0.36).max(40.0);
+    let counts_budget = (avail - title_w - md).max(32.0);
+    (elide_right(title, title_w, f22), elide_right(&compact, counts_budget, f15))
+}
+
+/// Resolve hover detail text for rendering. Under `privacy == true`, NEVER
+/// return stored unmasked hover text: re-derive the privacy-masked detail from
+/// `hovered_source` (task/now/post text blanked), or suppress if untyped.
+pub fn visible_hover_detail(ui: &SwarmUi, swarm: &Swarm, privacy: bool) -> Option<String> {
+    let (id, raw) = ui.hovered_detail.as_ref()?;
+    if id != &swarm.id {
+        return None;
+    }
+    if !privacy {
+        return Some(raw.clone());
+    }
+    let (_, src) = ui.hovered_source.as_ref().filter(|(sid, _)| sid == &swarm.id)?;
+    match src {
+        HoverSource::Member(name) => swarm
+            .members
+            .iter()
+            .find(|m| m.name == *name)
+            .map(|m| member_hover_detail(m, true)),
+        HoverSource::Post(seq) => swarm
+            .posts
+            .iter()
+            .find(|p| p.seq == *seq)
+            .map(|p| post_hover_detail(p, true)),
     }
 }
 
@@ -758,19 +833,29 @@ fn view_panel<'a>(
                 let now_shown = elide_right(&now_raw, col_now, f18);
                 let age_shown = m.active_at.map_or_else(String::new, |t| format_ago(t, ctx.now_ms));
 
-                let glyph_px = swarm_glyph_size(m, f18);
-                let m_row = container(
-                    row![
-                        container(
-                            text(swarm_glyph(m))
-                                .font(MONO)
-                                .size(glyph_px)
-                                .wrapping(text::Wrapping::None)
-                                .color(color(glyph_col)),
-                        )
+                let glyph_el: Element<'a, Msg> = if !m.stale && m.state == MemberState::Review {
+                    container(review_glyph_dot(glyph_col, fs))
+                        .padding(Padding { left: (1.0 * fs).round(), ..Padding::ZERO })
                         .width(Length::Fixed(col_glyph))
                         .height(Length::Fixed(lh28))
-                        .align_y(Alignment::Center),
+                        .align_y(Alignment::Center)
+                        .into()
+                } else {
+                    container(
+                        text(swarm_glyph(m))
+                            .font(MONO)
+                            .size(swarm_glyph_size(m, f18))
+                            .wrapping(text::Wrapping::None)
+                            .color(color(glyph_col)),
+                    )
+                    .width(Length::Fixed(col_glyph))
+                    .height(Length::Fixed(lh28))
+                    .align_y(Alignment::Center)
+                    .into()
+                };
+                let m_row = container(
+                    row![
+                        glyph_el,
                         container(
                             text(name_shown)
                                 .font(MONO_BOLD)
@@ -855,14 +940,11 @@ fn view_panel<'a>(
     let max_posts = ((posts_avail_h / lh22).floor() as usize).clamp(3, 12);
     let feed_rows = swarm.posts.len().min(max_posts);
 
-    let hovered_for_this = ui
-        .hovered_detail
-        .as_ref()
-        .and_then(|(id, detail)| (id == &swarm.id).then_some(detail.as_str()));
+    let hovered_for_this = visible_hover_detail(ui, swarm, ctx.privacy);
     let posts_h = posts_pane_height(single, feed_rows, used_roster_h, lh22, hovered_for_this.is_some());
 
     let posts_inner: Element<'a, Msg> = if let Some(detail) = hovered_for_this {
-        text(detail.to_owned())
+        text(detail)
             .font(MONO)
             .size(f15)
             .color(color(ctx.theme.foreground))
@@ -1299,27 +1381,56 @@ mod tests {
     }
 
     #[test]
-    fn header_texts_fit_single_line_on_portrait_and_review_glyph_scales_up() {
-        // Portrait DP-1 (1440px -> panel_w ~475px): title + counts must fit inside panel_w
-        let counts = "20/27 done · 5 working · 2 review · last post 1m";
-        let (t, c) = fit_header_texts("Gemini + Colab Blitz Wave 2: r982-r987", counts, false, 475.0, 22.0, 15.0, 6.0);
+    fn header_texts_preserve_last_post_on_portrait_and_privacy_masks_stale_hover() {
+        // Portrait DP-1 (1440px -> panel_w ~479px): both long and normal counts keep `last post` visible and fit single line
+        let long_counts = "20/27 done · 5 working · 2 review · last post 1m";
+        let (t, c) = fit_header_texts("Gemini + Colab Blitz Wave 2: r982-r987", long_counts, false, 479.0, 22.0, 15.0, 6.0);
         let used = t.chars().count() as f32 * 22.0 * ADVANCE_EM
             + 6.0
             + c.chars().count() as f32 * 15.0 * ADVANCE_EM;
-        assert!(used <= 475.0, "header width {used} exceeded portrait panel_w 475.0: title={t:?} counts={c:?}");
+        assert!(used <= 479.0, "header width {used} exceeded portrait panel_w 479.0: title={t:?} counts={c:?}");
+        assert!(c.contains("last post 1m"), "portrait counts must preserve last post, got {c:?}");
+
+        let short_counts = "27/32 done · 5 working · last post 2m";
+        let (_, c_short) = fit_header_texts("Wave 3 (PMUS 5m & Scale)", short_counts, false, 479.0, 22.0, 15.0, 6.0);
+        assert_eq!(c_short, short_counts);
 
         // Wide 2560px desk (panel_w ~950px): full counts preserved without elision
-        let (_, c_wide) = fit_header_texts("Rewrite Infomarchy dashboard in Rust", counts, false, 950.0, 22.0, 15.0, 6.0);
-        assert_eq!(c_wide, counts);
+        let (_, c_wide) = fit_header_texts("Rewrite Infomarchy dashboard in Rust", long_counts, false, 950.0, 22.0, 15.0, 6.0);
+        assert_eq!(c_wide, long_counts);
 
-        // Review glyph ◐ scales up to balance visual weight with ●
-        let working = member("a", "worker", MemberState::Working, "");
-        let review = member("b", "worker", MemberState::Review, "");
-        let mut stale_rev = member("c", "worker", MemberState::Review, "");
-        stale_rev.stale = true;
-        assert_eq!(swarm_glyph_size(&working, 18.0), 18.0);
-        assert!(swarm_glyph_size(&review, 18.0) > 18.0);
-        assert_eq!(swarm_glyph_size(&stale_rev, 18.0), 18.0);
+        // Privacy defense-in-depth: even if hover state was populated BEFORE privacy turned on,
+        // `visible_hover_detail` never leaks unmasked post text or task/now text.
+        let swarm = Swarm {
+            id: "sw-1".into(),
+            members: vec![member("lane-r989", "worker", MemberState::Working, "")],
+            posts: vec![SwarmPost {
+                seq: 84,
+                agent: "coordinator".into(),
+                to: "vault-sync-2".into(),
+                tag: "ready".into(),
+                text: "SUPER SECRET PRIVATE MESSAGE".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ui_post = SwarmUi {
+            expanded: None,
+            hovered_detail: Some(("sw-1".into(), post_hover_detail(&swarm.posts[0], false))),
+            hovered_source: Some(("sw-1".into(), HoverSource::Post(84))),
+        };
+        assert!(visible_hover_detail(&ui_post, &swarm, false).unwrap().contains("SUPER SECRET"));
+        let masked_post = visible_hover_detail(&ui_post, &swarm, true).unwrap();
+        assert!(!masked_post.contains("SUPER SECRET"), "privacy must mask post hover text: {masked_post:?}");
+        assert!(masked_post.contains("#84 coordinator"));
+
+        // Untyped legacy hover detail is completely suppressed under privacy
+        let ui_legacy = SwarmUi {
+            expanded: None,
+            hovered_detail: Some(("sw-1".into(), "RAW SECRET".into())),
+            hovered_source: None,
+        };
+        assert!(visible_hover_detail(&ui_legacy, &swarm, true).is_none());
     }
 
     #[test]

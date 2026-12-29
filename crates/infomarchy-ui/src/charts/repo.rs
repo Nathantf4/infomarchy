@@ -11,7 +11,7 @@
 
 use iced::mouse;
 use iced::widget::text::Wrapping;
-use iced::widget::{column, container, mouse_area, row, text, Row};
+use iced::widget::{column, container, mouse_area, row, space, text, Row};
 use iced::{Alignment, Border, Element, Length};
 use infomarchy_core::repo::RepoHealth;
 use infomarchy_core::session::{CiState, RepoChanges};
@@ -220,7 +220,8 @@ pub fn view_changes_with<'a>(expanded_key: Option<&str>, ctx: ViewCtx<'a>) -> El
     let sp_xs = ctx.sp(spacing::XS);
     let sp_sm = ctx.sp(spacing::SM);
     // `layout.rs` already passes the per-card width in `ctx.width`!
-    let inner_w = (ctx.width - ctx.sp(spacing::XL) * 2.0).max(160.0);
+    let inner_w = (ctx.width - ctx.sp(spacing::XL) * 2.0).max(80.0);
+    let row_inner_w = (inner_w - sp_sm * 2.0).max(60.0);
 
     let filtered: Vec<&RepoHealth> = ctx
         .snapshot
@@ -241,8 +242,8 @@ pub fn view_changes_with<'a>(expanded_key: Option<&str>, ctx: ViewCtx<'a>) -> El
     );
 
     let mut rows = column![].spacing(sp_sm).width(Length::Fill);
-    let name_w = (120.0 * fs).round().min(inner_w * 0.35);
-    let sum_w = (inner_w - name_w - 7.0 - sp_sm * 5.0 - 16.0).max(60.0);
+    let name_w = (120.0 * fs).round().min((row_inner_w * 0.35).max(36.0));
+    let sum_w = (row_inner_w - name_w - 7.0 - sp_sm * 3.0 - 16.0).max(0.0);
 
     for p in shown {
         let Some(c) = &p.changes else { continue };
@@ -256,6 +257,21 @@ pub fn view_changes_with<'a>(expanded_key: Option<&str>, ctx: ViewCtx<'a>) -> El
         let sum_col = if unseen { tone } else { t.text_dim() };
         let name_font = if unseen { MONO_BOLD } else { MONO };
 
+        let sum_slot: Element<'a, Msg> = if sum_w >= cap_px * 1.8 {
+            container(
+                text(elide_right(&change_summary(c), sum_w, cap_px))
+                    .font(MONO)
+                    .size(cap_px)
+                    .color(color(sum_col))
+                    .wrapping(Wrapping::None),
+            )
+            .width(Length::Fill)
+            .clip(true)
+            .into()
+        } else {
+            space::horizontal().into()
+        };
+
         let header = mouse_area(
             row![
                 status_dot(dot_col, 7.0),
@@ -265,12 +281,7 @@ pub fn view_changes_with<'a>(expanded_key: Option<&str>, ctx: ViewCtx<'a>) -> El
                     .color(color(t.foreground))
                     .width(Length::Fixed(name_w))
                     .wrapping(Wrapping::None),
-                text(elide_right(&change_summary(c), sum_w, cap_px))
-                    .font(MONO)
-                    .size(cap_px)
-                    .color(color(sum_col))
-                    .width(Length::Fill)
-                    .wrapping(Wrapping::None),
+                sum_slot,
                 text(if expanded { "▴" } else { "▾" })
                     .font(MONO)
                     .size(cap_px)
@@ -376,10 +387,11 @@ pub fn view_projects<'a>(ctx: ViewCtx<'a>) -> Element<'a, Msg> {
     let body_sm_px = ctx.px(font::BODY_SMALL);
     let sp_sm = ctx.sp(spacing::SM);
     // `layout.rs` already passes the per-card width in `ctx.width`!
-    let inner_w = (ctx.width - ctx.sp(spacing::XL) * 2.0).max(160.0);
-    let max_name_w = (120.0 * fs).round().min(inner_w * 0.28);
+    let inner_w = (ctx.width - ctx.sp(spacing::XL) * 2.0).max(80.0);
+    let row_inner_w = (inner_w - sp_sm * 2.0).max(60.0);
     let cap_char_w = cap_px * crate::widgets::elide::ADVANCE_EM;
     let body_char_w = body_sm_px * crate::widgets::elide::ADVANCE_EM;
+    let max_name_w = (120.0 * fs).round().min((row_inner_w * 0.28).max(36.0));
 
     let projects = &ctx.snapshot.ai.projects;
     let any_blocked = projects
@@ -432,7 +444,21 @@ pub fn view_projects<'a>(ctx: ViewCtx<'a>) -> Element<'a, Msg> {
         } else {
             4.0 * cap_char_w + ctx.sp(spacing::MD) * 2.0 + sp_sm + 2.0
         };
-        let detail_w = (inner_w - status_w - name_actual_w - agents_w - open_w - sp_sm * 6.0 - 4.0).max(40.0);
+        let raw_detail_w = row_inner_w - status_w - name_actual_w - agents_w - open_w - sp_sm * 5.0 - 4.0;
+        let detail_slot: Element<'a, Msg> = if raw_detail_w >= cap_char_w * 3.0 {
+            container(
+                text(elide_right(&detail, raw_detail_w, cap_px))
+                    .font(MONO)
+                    .size(cap_px)
+                    .color(color(t.text_dim()))
+                    .wrapping(Wrapping::None),
+            )
+            .width(Length::Fill)
+            .clip(true)
+            .into()
+        } else {
+            space::horizontal().into()
+        };
         // Left clickable region toggles project filter; OPEN tag is a sibling so
         // clicking OPEN never also fires the row's filter toggle.
         let left_click = mouse_area(
@@ -443,12 +469,7 @@ pub fn view_projects<'a>(ctx: ViewCtx<'a>) -> Element<'a, Msg> {
                     .size(body_sm_px)
                     .color(color(t.foreground))
                     .wrapping(Wrapping::None),
-                text(elide_right(&detail, detail_w, cap_px))
-                    .font(MONO)
-                    .size(cap_px)
-                    .color(color(t.text_dim()))
-                    .width(Length::Fill)
-                    .wrapping(Wrapping::None),
+                detail_slot,
                 text(agents_str)
                     .font(MONO)
                     .size(cap_px)

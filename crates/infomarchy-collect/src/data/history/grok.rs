@@ -74,8 +74,8 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn parse_grok_prompt_file(path: &Path) -> Vec<CachedRawRow> {
-    let history = read_history_tail(path, MAX_FILE_BYTES).unwrap_or_default();
+fn parse_grok_prompt_file(path: &Path) -> Option<Vec<CachedRawRow>> {
+    let history = read_history_tail(path, MAX_FILE_BYTES)?;
     let mut rows = Vec::new();
     for line in history.split('\n').filter(|l| !l.is_empty()) {
         let Some(e) = parse_json_bounded_depth(line, 2048, 12) else {
@@ -88,7 +88,7 @@ fn parse_grok_prompt_file(path: &Path) -> Vec<CachedRawRow> {
         let prompt = e.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
         rows.push(CachedRawRow { ts, session: session.to_owned(), text: safe_prompt(prompt) });
     }
-    rows
+    Some(rows)
 }
 
 /// Read Grok CLI prompt history and session dirs from `base` (uncached).
@@ -129,12 +129,15 @@ fn read_grok_cached(
                 && hit.sig == sig
             {
                 hit.rows.clone()
-            } else {
-                let parsed = parse_grok_prompt_file(&prompt_path);
+            } else if let Some(parsed) = parse_grok_prompt_file(&prompt_path) {
                 state
                     .grok_prompts
                     .insert(prompt_path, CachedGrokFile { sig, rows: parsed.clone() });
                 parsed
+            } else if let Some(prev) = state.grok_prompts.get(&prompt_path) {
+                prev.rows.clone()
+            } else {
+                Vec::new()
             };
             for row in rows {
                 if !row.session.is_empty() {
@@ -290,12 +293,17 @@ pub fn grok_bot_row(row: &serde_json::Value, now: i64) -> Option<GrokBotEntry> {
 
 /// Read Grok Bot roster & selection persistence slices (never opens transcript blobs).
 pub fn read_grok_bot_from(dir: &Path, now: i64) -> GrokBotState {
+    read_grok_bot_from_checked(dir, now).0
+}
+
+fn read_grok_bot_from_checked(dir: &Path, now: i64) -> (GrokBotState, bool) {
     if !dir.exists() {
-        return GrokBotState { present: false, ..Default::default() };
+        return (GrokBotState { present: false, ..Default::default() }, true);
     }
 
     let mut rows = Vec::new();
     let mut selected = String::new();
+    let mut complete = true;
     for file in ls_names(dir).into_iter().take(MAX_COLLECTION_ITEMS) {
         let Some(stem) = file.strip_suffix(".blob") else {
             continue;
@@ -303,11 +311,13 @@ pub fn read_grok_bot_from(dir: &Path, now: i64) -> GrokBotState {
         let key = decode_base32(stem);
         if key.ends_with(".roster.last-roster") {
             let Some(text) = read_regular_file_limited(&dir.join(&file), MAX_FILE_BYTES, 75) else {
+                complete = false;
                 continue;
             };
             let Some(v) =
                 parse_json_bounded_depth(&text, super::MAX_JSON_NODES, super::MAX_JSON_DEPTH)
             else {
+                complete = false;
                 continue;
             };
             if let Some(arr) = v
@@ -319,11 +329,13 @@ pub fn read_grok_bot_from(dir: &Path, now: i64) -> GrokBotState {
             }
         } else if key.ends_with(".selection.last-agent") {
             let Some(text) = read_regular_file_limited(&dir.join(&file), MAX_FILE_BYTES, 75) else {
+                complete = false;
                 continue;
             };
             let Some(v) =
                 parse_json_bounded_depth(&text, super::MAX_JSON_NODES, super::MAX_JSON_DEPTH)
             else {
+                complete = false;
                 continue;
             };
             if let Some(agent_id) = v
@@ -361,7 +373,7 @@ pub fn read_grok_bot_from(dir: &Path, now: i64) -> GrokBotState {
     let awaiting = bots.iter().filter(|b| b.awaiting).count() as u64;
     bots.truncate(MAX_GROK_BOT_CARDS);
 
-    GrokBotState { present: true, sessions, unread, awaiting, selected, bots }
+    (GrokBotState { present: true, sessions, unread, awaiting, selected, bots }, complete)
 }
 
 /// Read Grok + Grok Bot history for this tick (cached by `(mtime, len, ino)` in `state`).
@@ -388,14 +400,23 @@ pub fn read(ctx: &CollectContext, state: &mut HistoryState, out: &mut HistoryOut
         out.providers.grok_bot = c.state.clone();
         return;
     }
-    let parsed = read_grok_bot_from(&bot_dir, ctx.now);
-    state.grok_bot = Some(CachedGrokBot {
-        dir: bot_dir,
-        sigs,
-        cached_now: ctx.now,
-        state: parsed.clone(),
-    });
-    out.providers.grok_bot = parsed;
+    let (parsed, complete) = read_grok_bot_from_checked(&bot_dir, ctx.now);
+    if complete {
+        state.grok_bot = Some(CachedGrokBot {
+            dir: bot_dir,
+            sigs,
+            cached_now: ctx.now,
+            state: parsed.clone(),
+        });
+        out.providers.grok_bot = parsed;
+    } else if let Some(ref prev) = state.grok_bot
+        && prev.dir == bot_dir
+    {
+        // Preserve prior good state (with old sigs) so next tick retries.
+        out.providers.grok_bot = prev.state.clone();
+    } else {
+        out.providers.grok_bot = parsed;
+    }
 }
 
 #[cfg(test)]
@@ -588,5 +609,77 @@ mod tests {
         assert_eq!(state.bots[0].last_text, "Docker: enabled docker.service and verified it");
         let serialized = serde_json::to_string(&state).unwrap();
         assert!(!serialized.contains("SECRET_TRANSCRIPT_DO_NOT_READ"));
+    }
+
+    // Round 2 P1: unreadable prompt_history.jsonl / Grok Bot blob must not cache empty.
+    #[test]
+    fn grok_unreadable_files_do_not_cache_empty_and_recover() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_788_500_000_000_i64;
+        let ctx = CollectContext::for_home(dir.path().to_path_buf(), now);
+        let iso = chrono::DateTime::from_timestamp_millis(now - 60_000)
+            .unwrap()
+            .to_rfc3339();
+
+        let group = dir.path().join(".grok/sessions/proj");
+        std::fs::create_dir_all(&group).unwrap();
+        let prompt_path = group.join("prompt_history.jsonl");
+        std::fs::write(
+            &prompt_path,
+            serde_json::json!({
+                "timestamp": iso,
+                "session_id": "11111111-2222-3333-4444-555555555555",
+                "prompt": "grok recovery prompt"
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        let pdir = dir.path().join(".config/Grok Bot/sand-client-persistence");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let roster_key = "sand.client.slice.account.oauth%7Cuser_1.roster.last-roster";
+        let roster_blob = pdir.join(format!("{}.blob", encode_base32_lower(roster_key)));
+        std::fs::write(
+            &roster_blob,
+            serde_json::json!({
+                "schemaVersion": 2,
+                "value": {
+                    "rows": [{
+                        "id": "14132727-3b9d-4f83-be58-8094b3f861ff",
+                        "name": "Scout",
+                        "lastActivityAt": now - 5_000
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        for p in [&prompt_path, &roster_blob] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        let mut state = HistoryState::default();
+        let blocked = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(blocked.recent.len(), 0);
+        assert_eq!(blocked.providers.grok_bot.sessions, 0);
+        assert!(state.grok_prompts.is_empty());
+        assert!(state.grok_bot.is_none());
+
+        for p in [&prompt_path, &roster_blob] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let recovered = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(recovered.recent.len(), 1);
+        assert_eq!(recovered.recent[0].text, "grok recovery prompt");
+        assert_eq!(recovered.providers.grok_bot.sessions, 1);
+        assert_eq!(recovered.providers.grok_bot.bots[0].name, "Scout");
+        assert!(state.grok_bot.is_some());
     }
 }

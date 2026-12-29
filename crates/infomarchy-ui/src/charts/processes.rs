@@ -242,32 +242,24 @@ pub fn view<'a>(ui: &'a ProcsUi, ctx: ViewCtx<'a>) -> Element<'a, Msg> {
     let cmd_w = (btop_w - col_pid - col_name - col_thr - col_user - col_mem - col_cpu - sp_md * 6.0 - sb_gutter - 8.0).max(40.0);
     let gpu_prog_w = (nvtop_w - col_gpu - col_pid - col_type - col_mem - col_sm - sp_md * 5.0 - sb_gutter - 8.0).max(36.0);
 
-    // ---- LEFT (BTOP): CPU package header ----
-    let mut cpu_strip_items: Vec<Element<'a, Msg>> = Vec::new();
-    cpu_strip_items.push(
-        text("CPU")
-            .font(MONO_BOLD)
-            .size(cap_px)
-            .color(color(t.cyan))
-            .into(),
-    );
+    // ---- LEFT (BTOP): CPU package header (strictly single-line, elided on narrow/portrait) ----
+    let cap_char_w = cap_px * crate::widgets::elide::ADVANCE_EM;
+    let gov = cd.governor.as_deref().unwrap_or("");
+    let gov_w = if gov.is_empty() {
+        0.0
+    } else {
+        gov.chars().count() as f32 * cap_char_w + sp_sm
+    };
+    let cpu_budget = (btop_w - gov_w - 4.0).max(80.0);
+
     let pkg_str = match cd.temp_crit {
         Some(crit) if crit > 0.0 => format!("PKG {}/{:.0}°", temp_text(cd.pkg_temp), crit.round()),
         _ => format!("PKG {}", temp_text(cd.pkg_temp)),
     };
-    cpu_strip_items.push(
-        text(pkg_str)
-            .font(MONO_BOLD)
-            .size(cap_px)
-            .color(color(temp_tone(t, cd.pkg_temp)))
-            .into(),
-    );
     let (pwr_str, pwr_col) = match cd.power {
         Some(w) if w.is_finite() => (format!("{:.0}W pkg", w.round()), t.foreground),
         _ => ("power —".to_owned(), t.text_faint()),
     };
-    cpu_strip_items.push(text(pwr_str).font(MONO).size(cap_px).color(color(pwr_col)).into());
-
     let freq_str = match cd.mhz_avg {
         Some(avg) if avg > 0.0 => {
             let max = cd.mhz_max.unwrap_or(avg);
@@ -275,25 +267,20 @@ pub fn view<'a>(ui: &'a ProcsUi, ctx: ViewCtx<'a>) -> Element<'a, Msg> {
         }
         _ => "—".to_owned(),
     };
-    cpu_strip_items.push(text(freq_str).font(MONO).size(cap_px).color(color(t.foreground)).into());
 
+    // Ordered by priority so portrait DP-1 drops trailing secondary fields
+    // cleanly instead of wrapping onto 2 lines.
+    let mut cpu_tokens: Vec<(String, Rgba, bool)> = vec![
+        ("CPU".to_owned(), t.cyan, true),
+        (pkg_str, temp_tone(t, cd.pkg_temp), true),
+        (pwr_str, pwr_col, false),
+        (freq_str, t.foreground, false),
+    ];
     for v in &cd.volts {
-        cpu_strip_items.push(
-            text(format!("{} {:.3}V", v.label, v.v))
-                .font(MONO)
-                .size(cap_px)
-                .color(color(t.foreground))
-                .into(),
-        );
+        cpu_tokens.push((format!("{} {:.3}V", v.label, v.v), t.foreground, false));
     }
     for bt in &cd.board_temps {
-        cpu_strip_items.push(
-            text(format!("{} {}", bt.label, temp_text(Some(bt.c))))
-                .font(MONO)
-                .size(cap_px)
-                .color(color(t.text_dim()))
-                .into(),
-        );
+        cpu_tokens.push((format!("{} {}", bt.label, temp_text(Some(bt.c))), t.text_dim(), false));
     }
     if !m.cpu.load.is_empty() {
         let load_str = m
@@ -304,26 +291,58 @@ pub fn view<'a>(ui: &'a ProcsUi, ctx: ViewCtx<'a>) -> Element<'a, Msg> {
             .map(|v| format!("{v:.2}"))
             .collect::<Vec<_>>()
             .join(" ");
+        cpu_tokens.push((format!("load {load_str}"), t.text_dim(), false));
+    }
+
+    let mut cpu_strip_items: Vec<Element<'a, Msg>> = Vec::new();
+    let mut used_w = 0.0_f32;
+    for (idx, (tok, col, bold)) in cpu_tokens.into_iter().enumerate() {
+        let gap_w = if idx == 0 { 0.0 } else { sp_lg };
+        let w = tok.chars().count() as f32 * cap_char_w;
+        if idx >= 2 && used_w + gap_w + w > cpu_budget {
+            let rem = cpu_budget - used_w - gap_w;
+            if rem >= cap_char_w * 5.0 {
+                let elided = elide_right(&tok, rem, cap_px);
+                cpu_strip_items.push(
+                    text(elided)
+                        .font(if bold { MONO_BOLD } else { MONO })
+                        .size(cap_px)
+                        .color(color(col))
+                        .wrapping(Wrapping::None)
+                        .into(),
+                );
+            }
+            break;
+        }
+        used_w += gap_w + w;
         cpu_strip_items.push(
-            text(format!("load {load_str}"))
-                .font(MONO)
+            text(tok)
+                .font(if bold { MONO_BOLD } else { MONO })
                 .size(cap_px)
-                .color(color(t.text_dim()))
+                .color(color(col))
+                .wrapping(Wrapping::None)
                 .into(),
         );
     }
-    let gov = cd.governor.as_deref().unwrap_or("");
-    let cpu_header_row = row![
-        Row::with_children(cpu_strip_items)
-            .spacing(sp_lg)
-            .wrap()
-            .vertical_spacing(sp_xs),
-        space::horizontal(),
-        text(gov.to_owned()).font(MONO).size(cap_px).color(color(t.text_faint())),
-    ]
-    .spacing(sp_sm)
-    .align_y(Alignment::Center)
-    .width(Length::Fill);
+
+    let cpu_header_row = container(
+        row![
+            Row::with_children(cpu_strip_items)
+                .spacing(sp_lg)
+                .align_y(Alignment::Center),
+            space::horizontal(),
+            text(gov.to_owned())
+                .font(MONO)
+                .size(cap_px)
+                .color(color(t.text_faint()))
+                .wrapping(Wrapping::None),
+        ]
+        .spacing(sp_sm)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .clip(true);
 
     // ---- LEFT (BTOP): Per-core thread grid (C0..Cn) ----
     let mut btop_col = column![cpu_header_row]
@@ -374,49 +393,84 @@ pub fn view<'a>(ui: &'a ProcsUi, ctx: ViewCtx<'a>) -> Element<'a, Msg> {
         btop_col = btop_col.push(grid_rows);
     }
 
-    // ---- LEFT (BTOP): FANS + RAPL strip ----
+    // ---- LEFT (BTOP): FANS + RAPL strip (strictly single-line, never wraps RAPL) ----
     if !cd.fans.is_empty() || cd.power.is_none() {
         let mut fan_items: Vec<Element<'a, Msg>> = Vec::new();
+        let mut fans_used_w = 0.0_f32;
+        let fans_budget = (btop_w - 4.0).max(80.0);
         if !cd.fans.is_empty() {
             fan_items.push(
                 text("FANS")
                     .font(MONO_BOLD)
                     .size(cap_px)
                     .color(color(t.cyan))
+                    .wrapping(Wrapping::None)
                     .into(),
             );
+            fans_used_w += 4.0 * cap_char_w;
             for f in &cd.fans {
                 let rpm = f.rpm.map_or("—".to_owned(), |r| format!("{:.0}", r.round()));
                 let label = match f.pwm_pct {
                     Some(pwm) => format!("{} {rpm} rpm · {:.0}%", f.label, pwm.round()),
                     None => format!("{} {rpm} rpm", f.label),
                 };
+                let w = label.chars().count() as f32 * cap_char_w;
+                if fans_used_w + sp_lg + w > fans_budget {
+                    let rem = fans_budget - fans_used_w - sp_lg;
+                    if rem >= cap_char_w * 6.0 {
+                        let col = if f.pwm_pct.is_some_and(|p| p >= 100.0) {
+                            t.yellow
+                        } else {
+                            t.foreground
+                        };
+                        fan_items.push(
+                            text(elide_right(&label, rem, cap_px))
+                                .font(MONO)
+                                .size(cap_px)
+                                .color(color(col))
+                                .wrapping(Wrapping::None)
+                                .into(),
+                        );
+                        fans_used_w = fans_budget;
+                    }
+                    break;
+                }
+                fans_used_w += sp_lg + w;
                 let col = if f.pwm_pct.is_some_and(|p| p >= 100.0) {
                     t.yellow
                 } else {
                     t.foreground
                 };
-                fan_items.push(text(label).font(MONO).size(cap_px).color(color(col)).into());
+                fan_items.push(
+                    text(label)
+                        .font(MONO)
+                        .size(cap_px)
+                        .color(color(col))
+                        .wrapping(Wrapping::None)
+                        .into(),
+                );
             }
         }
-        let rapl_note = if cd.power.is_none() {
-            "power: RAPL needs read access"
-        } else {
-            ""
-        };
-        btop_col = btop_col.push(
-            row![
-                Row::with_children(fan_items)
-                    .spacing(sp_lg)
-                    .wrap()
-                    .vertical_spacing(sp_xs),
-                space::horizontal(),
-                text(rapl_note).font(MONO).size(cap_px).color(color(t.text_faint())),
-            ]
-            .spacing(sp_sm)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
-        );
+        let rapl_avail = (btop_w - fans_used_w - sp_md - 4.0).max(0.0);
+        let mut fan_row = row![
+            Row::with_children(fan_items)
+                .spacing(sp_lg)
+                .align_y(Alignment::Center),
+        ]
+        .spacing(sp_sm)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+        if cd.power.is_none() && rapl_avail >= cap_char_w * 8.0 {
+            let rapl_txt = elide_right("power: RAPL needs read access", rapl_avail, cap_px);
+            fan_row = fan_row.push(space::horizontal()).push(
+                text(rapl_txt)
+                    .font(MONO)
+                    .size(cap_px)
+                    .color(color(t.text_faint()))
+                    .wrapping(Wrapping::None),
+            );
+        }
+        btop_col = btop_col.push(container(fan_row).width(Length::Fill).clip(true));
     }
 
     btop_col = btop_col.push(divider_h(t));

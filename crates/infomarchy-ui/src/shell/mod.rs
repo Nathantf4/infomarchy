@@ -314,7 +314,11 @@ impl App {
         let loaded = self.store.load();
         if loaded != self.settings {
             let vis_changed = loaded.dashboard_visible != self.settings.dashboard_visible;
+            let privacy_turned_on = !self.settings.privacy_mode && loaded.privacy_mode;
             self.settings = loaded;
+            if privacy_turned_on {
+                self.on_privacy_enabled();
+            }
             if vis_changed {
                 self.retarget_wallpaper_fade();
             }
@@ -327,6 +331,21 @@ impl App {
         self.anim_now = now;
         let target = if self.settings.dashboard_visible { self.wallpaper_opacity } else { 1.0 };
         self.wallpaper_fade.set_target(target, now);
+    }
+
+    /// Clear any cached hover/preview text that could leak unmasked messages or
+    /// thumbnails when privacy mode turns on (via hotkey, strip click, IPC, or
+    /// external `dashboard.json` reload).
+    fn on_privacy_enabled(&mut self) {
+        let now_ms = infomarchy_core::now_ms();
+        self.cards.swarm.clear_hover();
+        self.cards.sessions.hovered = None;
+        self.cards.sessions.hovered_key = None;
+        self.cards.sessions.hovered_provider_toggle = None;
+        self.cards.sessions.hovered_member = None;
+        self.cards.preview.set_hover(None, now_ms, true);
+        self.cards.sync_snapshot(&self.snapshot, true, now_ms);
+        self.charts.invalidate();
     }
 
     fn set_dashboard_visible(&mut self, visible: bool) {
@@ -406,7 +425,12 @@ impl App {
             SettingsChange::Privacy(v) => {
                 self.privacy_unlock.reset();
                 self.settings.privacy_mode = v;
-                self.cards.sync_snapshot(&self.snapshot, v, infomarchy_core::now_ms());
+                if v {
+                    self.on_privacy_enabled();
+                } else {
+                    self.cards.sync_snapshot(&self.snapshot, false, infomarchy_core::now_ms());
+                    self.charts.invalidate();
+                }
             }
         }
         self.persist();
@@ -1103,7 +1127,12 @@ impl App {
         let next = self.privacy_unlock.press(self.settings.privacy_mode, now);
         if next != self.settings.privacy_mode {
             self.settings.privacy_mode = next;
-            self.cards.sync_snapshot(&self.snapshot, next, infomarchy_core::now_ms());
+            if next {
+                self.on_privacy_enabled();
+            } else {
+                self.cards.sync_snapshot(&self.snapshot, false, infomarchy_core::now_ms());
+                self.charts.invalidate();
+            }
             self.persist();
             self.push_visibility();
         }
@@ -1310,11 +1339,9 @@ async fn fetch_hypr_rounding() -> Option<i64> {
     if let Some(r) = infomarchy_actions::hyprland::rounding().await {
         return Some(r);
     }
-    let out = tokio::process::Command::new("hyprctl")
-        .args(["-j", "getoption", "decoration:rounding"])
-        .output()
-        .await
-        .ok()?;
+    let mut cmd = tokio::process::Command::new("hyprctl");
+    cmd.args(["-j", "getoption", "decoration:rounding"]).kill_on_drop(true);
+    let out = tokio::time::timeout(surfaces::HYPRCTL_TIMEOUT, cmd.output()).await.ok()?.ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1574,5 +1601,37 @@ mod tests {
             11,
         );
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn enabling_privacy_via_hotkey_or_ipc_clears_swarm_hover_and_previews() {
+        let d = TestDir::new();
+        let mut app = test_app(&d);
+
+        // Seed unmasked swarm post hover + hovered session + active preview
+        app.cards.swarm.hovered_detail = Some(("s1".into(), "#12 alice: secret payload".into()));
+        app.cards.swarm.hovered_source = Some(("s1".into(), cards::swarm_board::HoverSource::Post(12)));
+        app.cards.sessions.hovered = Some(99);
+        app.cards.preview.set_hover(Some("0xabc".into()), 1000, false);
+
+        // 1. Hotkey / strip toggle turns privacy on and clears all hover/preview state
+        app.privacy_press();
+        assert!(app.settings.privacy_mode);
+        assert!(app.cards.swarm.hovered_detail.is_none());
+        assert!(app.cards.swarm.hovered_source.is_none());
+        assert!(app.cards.sessions.hovered.is_none());
+        assert!(!app.cards.preview.enabled);
+        assert!(app.cards.preview.address.is_none());
+
+        // Turn privacy back off and re-seed hover
+        let _ = app.handle_ipc_command(IpcCommand::Privacy { op: Toggle::Set(false) });
+        app.cards.swarm.hovered_detail = Some(("s2".into(), "#45 bob: confidential".into()));
+        app.cards.swarm.hovered_source = Some(("s2".into(), cards::swarm_board::HoverSource::Post(45)));
+
+        // 2. IPC `privacy on` clears swarm hover immediately
+        let (resp, _) = app.handle_ipc_command(IpcCommand::Privacy { op: Toggle::Set(true) });
+        assert_eq!(resp.data, Some(serde_json::json!(true)));
+        assert!(app.cards.swarm.hovered_detail.is_none());
+        assert!(app.cards.swarm.hovered_source.is_none());
     }
 }

@@ -29,6 +29,8 @@ pub struct CardOpts {
     pub dragging: bool,
     /// Optional fixed height constraint (`Length::Fill` for flexible bottom cards).
     pub fill_height: bool,
+    /// Optional available card width for proactive header-hint elision.
+    pub max_width: Option<f32>,
 }
 
 /// True for the 8 reorderable cards in `InfoView.qml` (`opsOrder` + `rightOrder`),
@@ -67,6 +69,8 @@ pub fn card_with_opts<'a, M: 'a>(
     let show_grip = opts.draggable.unwrap_or_else(|| is_reorderable_title(title));
     let mut col = column![].spacing(spacing::MD * s);
     if !title.is_empty() {
+        let cap_px = theme.font_px(font::CAPTION);
+        let upper_title = title.to_uppercase();
         let mut hdr = row![].spacing(spacing::SM * s).align_y(Alignment::Center);
         if show_grip {
             let grip_tone = if opts.dragging { theme.cyan } else { theme.text_faint() };
@@ -74,25 +78,39 @@ pub fn card_with_opts<'a, M: 'a>(
                 text("⋮⋮")
                     .font(MONO)
                     .size(theme.font_px(font::BODY_SMALL))
-                    .color(color(grip_tone)),
+                    .color(color(grip_tone))
+                    .wrapping(text::Wrapping::None),
             );
         }
         hdr = hdr.push(
-            text(title.to_uppercase())
+            text(upper_title.clone())
                 .font(MONO_BOLD)
-                .size(theme.font_px(font::CAPTION))
-                .color(color(theme.text_dim())),
+                .size(cap_px)
+                .color(color(theme.text_dim()))
+                .wrapping(text::Wrapping::None),
         );
         hdr = hdr.push(space::horizontal());
         if !hint.is_empty() {
-            hdr = hdr.push(
-                text(hint.to_owned())
-                    .font(MONO)
-                    .size(theme.font_px(font::CAPTION))
-                    .color(color(theme.text_faint())),
-            );
+            let shown_hint = match opts.max_width {
+                Some(w) => {
+                    let grip_w = if show_grip { 18.0 * theme.font_scale } else { 0.0 };
+                    let title_w = crate::widgets::elide::measure_width(&upper_title, cap_px);
+                    let avail = (w - spacing::XL * s * 2.0 - grip_w - title_w - spacing::MD * s).max(0.0);
+                    crate::widgets::elide::elide_right(hint, avail, cap_px)
+                }
+                None => hint.to_owned(),
+            };
+            if !shown_hint.is_empty() {
+                hdr = hdr.push(
+                    text(shown_hint)
+                        .font(MONO)
+                        .size(cap_px)
+                        .color(color(theme.text_faint()))
+                        .wrapping(text::Wrapping::None),
+                );
+            }
         }
-        col = col.push(hdr);
+        col = col.push(container(hdr).width(Length::Fill).clip(true));
     }
     col = col.push(body);
 

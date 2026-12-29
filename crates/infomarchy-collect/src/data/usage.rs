@@ -422,39 +422,53 @@ pub fn grok_session_usage(base: &Path, today_start: i64) -> GrokSessionUsage {
             let (active, model) = match cached {
                 Some(hit) => hit,
                 None => {
-                    let Some(txt) =
-                        read_regular_file_limited(&summary_path, history::MAX_FILE_BYTES, 75)
-                    else {
-                        continue;
-                    };
-                    let Some(summary) = parse_json_bounded_depth(
-                        &txt,
-                        history::MAX_JSON_NODES,
-                        history::MAX_JSON_DEPTH,
-                    ) else {
-                        continue;
-                    };
-                    let active_str = summary
-                        .as_object()
-                        .and_then(|o| first_non_null(o, &["last_active_at", "updated_at"]))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let parsed_active = parse_iso_ms(&ui_string(active_str, 64));
-                    let parsed_model = ui_string(
-                        summary
-                            .get("current_model_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(""),
-                        64,
-                    );
-                    let mut cache = USAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-                    if cache.grok_summaries.len() >= 512 {
-                        cache.grok_summaries.clear();
+                    let loaded = read_regular_file_limited(&summary_path, history::MAX_FILE_BYTES, 75)
+                        .and_then(|txt| {
+                            parse_json_bounded_depth(
+                                &txt,
+                                history::MAX_JSON_NODES,
+                                history::MAX_JSON_DEPTH,
+                            )
+                        });
+                    match loaded {
+                        Some(summary) => {
+                            let active_str = summary
+                                .as_object()
+                                .and_then(|o| first_non_null(o, &["last_active_at", "updated_at"]))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let parsed_active = parse_iso_ms(&ui_string(active_str, 64));
+                            let parsed_model = ui_string(
+                                summary
+                                    .get("current_model_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(""),
+                                64,
+                            );
+                            let mut cache = USAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                            if cache.grok_summaries.len() >= 512 {
+                                cache.grok_summaries.clear();
+                            }
+                            cache
+                                .grok_summaries
+                                .insert(summary_path, (sig, parsed_active, parsed_model.clone()));
+                            (parsed_active, parsed_model)
+                        }
+                        None => {
+                            // Preserve prior cached summary (old sig) on transient read failure.
+                            let prev = {
+                                let cache = USAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                                cache
+                                    .grok_summaries
+                                    .get(&summary_path)
+                                    .map(|(_, active, model)| (*active, model.clone()))
+                            };
+                            let Some(hit) = prev else {
+                                continue;
+                            };
+                            hit
+                        }
                     }
-                    cache
-                        .grok_summaries
-                        .insert(summary_path, (sig, parsed_active, parsed_model.clone()));
-                    (parsed_active, parsed_model)
                 }
             };
             if let Some(ts) = active
@@ -689,21 +703,30 @@ pub async fn collect_usage(
         let j = match cached {
             Some(v) => v,
             None => {
-                let Some(text) = read_regular_file_limited(&path, MAX_USAGE_FILE_BYTES, 75) else {
-                    continue;
-                };
-                let Some(parsed) = parse_json_bounded_depth(&text, 4000, 12) else {
-                    continue;
-                };
-                if !parsed.is_object() {
-                    continue;
+                let loaded = read_regular_file_limited(&path, MAX_USAGE_FILE_BYTES, 75)
+                    .and_then(|text| parse_json_bounded_depth(&text, 4000, 12))
+                    .filter(|v| v.is_object());
+                match loaded {
+                    Some(parsed) => {
+                        let mut cache = USAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                        if cache.files.len() >= 128 {
+                            cache.files.clear();
+                        }
+                        cache.files.insert(path, (sig, parsed.clone()));
+                        parsed
+                    }
+                    None => {
+                        // Preserve prior cached usage payload (old sig) on transient read failure.
+                        let prev = {
+                            let cache = USAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                            cache.files.get(&path).map(|(_, v)| v.clone())
+                        };
+                        let Some(v) = prev else {
+                            continue;
+                        };
+                        v
+                    }
                 }
-                let mut cache = USAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-                if cache.files.len() >= 128 {
-                    cache.files.clear();
-                }
-                cache.files.insert(path, (sig, parsed.clone()));
-                parsed
             }
         };
         let stem = f.strip_suffix(".json").unwrap_or(&f);
@@ -737,17 +760,22 @@ pub async fn collect_usage(
             };
             let rows = match cached_rows {
                 Some(r) => Some(r),
-                None => {
-                    let loaded = read_usage_rows(&db_path);
-                    if let Some(ref r) = loaded {
+                None => match read_usage_rows(&db_path) {
+                    Some(loaded) => {
                         let mut cache = USAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
                         if cache.opencode_rows.len() >= 16 {
                             cache.opencode_rows.clear();
                         }
-                        cache.opencode_rows.insert(db_path, (sig, r.clone()));
+                        cache.opencode_rows.insert(db_path, (sig, loaded.clone()));
+                        Some(loaded)
                     }
-                    loaded
-                }
+                    None => {
+                        // Do NOT cache failed/locked SQLite reads; replay prior cached
+                        // rows (keeping old sig) so the next tick retries.
+                        let cache = USAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                        cache.opencode_rows.get(&db_path).map(|(_, r)| r.clone())
+                    }
+                },
             };
             if let Some(rows) = rows
                 && let Some(raw_oc) = opencode_usage_from_rows(&rows, ctx.now)
@@ -1121,5 +1149,49 @@ mod tests {
         assert!(usage.contains_key("opencode"));
         assert!(usage["opencode"].ready);
         assert_eq!(usage["opencode"].today_total_tokens, 850);
+    }
+
+    // Round 2 P1: locked opencode.db during collect_usage must not cache empty rows.
+    #[tokio::test]
+    async fn collect_usage_locked_opencode_db_recovers_on_next_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 9, 15, 14, 0, 0).unwrap().timestamp_millis();
+        let ctx = CollectContext::for_home(dir.path().to_path_buf(), now);
+        let oc_dir = dir.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&oc_dir).unwrap();
+        let db_path = oc_dir.join("opencode.db");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO message VALUES ('a1', 'ses_abc12345', ?1, ?2)",
+            rusqlite::params![
+                now - 60_000,
+                serde_json::json!({
+                    "role": "assistant",
+                    "providerID": "kimi",
+                    "modelID": "k2",
+                    "tokens": {"input": 500, "output": 200}
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+
+        db.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        let hist = history::HistoryOutput::default();
+        let locked = collect_usage(&ctx, &hist).await;
+        assert!(
+            !locked.contains_key("opencode"),
+            "locked opencode.db must not populate or cache empty usage"
+        );
+
+        db.execute_batch("ROLLBACK;").unwrap();
+        drop(db);
+        let recovered = collect_usage(&ctx, &hist).await;
+        assert!(recovered.contains_key("opencode"));
+        assert_eq!(recovered["opencode"].today_total_tokens, 700);
     }
 }

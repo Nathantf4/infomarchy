@@ -275,23 +275,6 @@ pub async fn load(model: &str, host: Option<&str>) -> ActionResult {
     control(OllamaAction::Load, model, host).await
 }
 
-/// Load `model` only when [`needs_confirmation`] is false or `confirmed` is true.
-pub async fn load_checked(
-    model: &str,
-    host: Option<&str>,
-    confirmed: bool,
-    model_size_bytes: u64,
-    gpu_mem_total: Option<u64>,
-    gpu_mem_used: Option<u64>,
-    ram_free_bytes: u64,
-) -> ActionResult {
-    if !confirmed && needs_confirmation(model_size_bytes, gpu_mem_total, gpu_mem_used, ram_free_bytes)
-    {
-        return ActionResult::err("large model · press confirm to pin in memory");
-    }
-    load(model, host).await
-}
-
 /// Unload `model` (`keep_alive: 0`) after checking `/api/ps`.
 pub async fn unload(model: &str, host: Option<&str>) -> ActionResult {
     control(OllamaAction::Unload, model, host).await
@@ -500,13 +483,5 @@ mod tests {
         let got = read_bounded_input(stream, MAX_INPUT_BYTES).await;
         assert_eq!(got.as_deref(), Some(r#"{"action":"unload","model":"x:y"}"#));
         assert_eq!(*extra_pulls.lock().unwrap(), 0, "must not pull after newline");
-    }
-
-    #[tokio::test]
-    async fn load_checked_blocks_large_model_until_confirmed() {
-        const GIB: u64 = 1024 * 1024 * 1024;
-        let res = load_checked("qwen3:8b", Some("http://127.0.0.1:9"), false, 8 * GIB, None, None, 64 * GIB).await;
-        assert!(!res.ok);
-        assert!(res.message.contains("confirm"));
     }
 }

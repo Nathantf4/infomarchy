@@ -82,7 +82,8 @@ pub fn pi_session_id_from_name(file_name: &str) -> String {
 fn parse_pi_file(full: &Path, name: &str, sig: FileSig) -> Option<CachedPiFile> {
     let mut cwd = String::new();
     let mut session = pi_session_id_from_name(name);
-    if let Some(head) = read_regular_file_head(full, 4096) {
+    if sig.len > 0 {
+        let head = read_regular_file_head(full, 4096)?;
         let first_line = head.split('\n').next().unwrap_or("");
         if let Some(header) = parse_json_bounded_depth(first_line, 2048, 8)
             && header.get("type").and_then(|v| v.as_str()) == Some("session")
@@ -184,12 +185,12 @@ fn read_pi_cached(
                 && hit.sig == sig
             {
                 Some(hit.clone())
+            } else if let Some(c) = parse_pi_file(&full, &name, sig) {
+                state.pi_files.insert(full, c.clone());
+                Some(c)
             } else {
-                let res = parse_pi_file(&full, &name, sig);
-                if let Some(ref c) = res {
-                    state.pi_files.insert(full, c.clone());
-                }
-                res
+                // On transient read failure, preserve prior cached entry (old sig) to retry next tick.
+                state.pi_files.get(&full).cloned()
             };
 
             let Some(cached) = parsed else {
@@ -236,8 +237,8 @@ fn read_pi_cached(
 // Kimi Code
 // ---------------------------------------------------------------------------
 
-fn parse_kimi_wire(wire: &Path) -> Vec<(i64, Option<String>)> {
-    let txt = read_history_tail(wire, MAX_FILE_BYTES).unwrap_or_default();
+fn parse_kimi_wire(wire: &Path) -> Option<Vec<(i64, Option<String>)>> {
+    let txt = read_history_tail(wire, MAX_FILE_BYTES)?;
     let mut rows = Vec::new();
     for line in txt.split('\n').filter(|l| !l.is_empty()) {
         if !line.contains("\"context.append_message\"") || !line.contains("\"role\":\"user\"") {
@@ -269,7 +270,7 @@ fn parse_kimi_wire(wire: &Path) -> Vec<(i64, Option<String>)> {
         };
         rows.push((ts, kept));
     }
-    rows
+    Some(rows)
 }
 
 pub fn read_kimi_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput) {
@@ -326,12 +327,15 @@ fn read_kimi_cached(
                 && hit.sig == sig
             {
                 hit.rows.clone()
-            } else {
-                let parsed = parse_kimi_wire(&wire);
+            } else if let Some(parsed) = parse_kimi_wire(&wire) {
                 state
                     .kimi_files
                     .insert(wire, CachedKimiFile { sig, rows: parsed.clone() });
                 parsed
+            } else if let Some(prev) = state.kimi_files.get(&wire) {
+                prev.rows.clone()
+            } else {
+                Vec::new()
             };
             for (ts, maybe_text) in rows {
                 prompts += 1;
@@ -631,14 +635,14 @@ fn read_cursor_cached(
                 && hit.sig == sig
             {
                 Some(hit.rows.clone())
+            } else if let Some(r) = parse_cursor_file(&path, ctx.now) {
+                state
+                    .cursor_files
+                    .insert(path, CachedCursorFile { sig, rows: r.clone() });
+                Some(r)
             } else {
-                let res = parse_cursor_file(&path, ctx.now);
-                if let Some(ref r) = res {
-                    state
-                        .cursor_files
-                        .insert(path, CachedCursorFile { sig, rows: r.clone() });
-                }
-                res
+                // On transient read failure, preserve prior cached entry (old sig) to retry next tick.
+                state.cursor_files.get(&path).map(|hit| hit.rows.clone())
             };
             let Some(rows) = rows else {
                 continue;
@@ -879,5 +883,46 @@ mod tests {
         assert_eq!(out.recent.len(), 1);
         assert_eq!(out.recent[0].text, "refactor the collector");
         assert_eq!(out.recent[0].project, "~/Code/kimi-proj");
+    }
+
+    // Round 2 P1: unreadable Kimi wire.jsonl must not cache empty rows.
+    #[test]
+    fn kimi_unreadable_wire_does_not_cache_empty_and_recovers() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_788_500_000_000_i64;
+        let ctx = CollectContext::for_home(dir.path().to_path_buf(), now);
+        let kdir = dir.path().join(".kimi-code");
+        let sid = "kimi_session_12345";
+        let wire_dir = kdir.join("sessions/wdhash").join(sid).join("agents/main");
+        std::fs::create_dir_all(&wire_dir).unwrap();
+        let wire = wire_dir.join("wire.jsonl");
+        std::fs::write(
+            &wire,
+            serde_json::json!({
+                "type": "context.append_message",
+                "time": now - 10_000,
+                "message": {"role": "user", "content": [{"type": "text", "text": "kimi recovered"}]}
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        std::fs::set_permissions(&wire, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut state = HistoryState::default();
+        let blocked = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(blocked.providers.kimi.prompts, Some(0));
+        assert!(state.kimi_files.is_empty());
+
+        std::fs::set_permissions(&wire, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let recovered = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(recovered.providers.kimi.prompts, Some(1));
+        assert_eq!(recovered.recent.len(), 1);
+        assert_eq!(recovered.recent[0].text, "kimi recovered");
+        assert_eq!(state.kimi_files.len(), 1);
     }
 }

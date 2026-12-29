@@ -1,15 +1,19 @@
 //! Live theme + wallpaper watcher (`UI_SPEC.md` §2.3):
-//! - inotify the **parent directory** `~/.local/state/omarchy/current/`
-//!   non-recursively (since `omarchy-theme-set` replaces `theme/` via
-//!   `rm -rf + mv`) and the parent directory of `~/.config/omarchy/shell.toml`
+//! - inotify `~/.local/state/omarchy/current/` (catches `rm -rf theme && mv
+//!   next theme`, `theme.generation`, and `background` symlink swaps),
+//!   `~/.local/state/omarchy/current/theme/` (catches in-place `colors.toml` /
+//!   `shell.toml` edits, automatically re-attached after a `theme/` dir swap),
+//!   and the parent directory of `~/.config/omarchy/shell.toml`
 //! - 150 ms debounce before emitting [`ThemeEvent`]
-//! - 5 s `readlink` (`canonicalize`) fallback poll for `current/background`
-//! - 30 s colors fallback poll if inotify setup failed
+//! - 5 s fallback poll for `current/background` (`readlink`) and `shell.toml` /
+//!   theme file mtime+size changes (covers failed inotify setup or late-created
+//!   config dirs)
+//! - 30 s content fallback poll when any inotify watch is unavailable
 //! - gracefully skips video wallpaper paths without crashing.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use infomarchy_core::OmarchyTheme;
 use notify::{Event, RecursiveMode, Watcher};
@@ -17,9 +21,9 @@ use tokio::sync::mpsc;
 
 /// Debounce interval for bursty theme/symlink swap events (`UI_SPEC.md` §2.3).
 pub const DEBOUNCE_DURATION: Duration = Duration::from_millis(150);
-/// Fallback `readlink` poll interval for `current/background` (`Infomarchy.qml`).
+/// Fallback `readlink` + `shell.toml` mtime poll interval (`Infomarchy.qml`).
 pub const BG_POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// Fallback colors poll interval if inotify setup fails (`UI_SPEC.md` §2.3).
+/// Fallback colors content poll interval if any inotify watch failed (`UI_SPEC.md` §2.3).
 pub const COLORS_FALLBACK_POLL: Duration = Duration::from_secs(30);
 
 /// What changed.
@@ -75,6 +79,7 @@ pub async fn load_live_theme() -> std::io::Result<OmarchyTheme> {
 #[derive(Debug, Clone, Copy, Default)]
 struct DirtyFlags {
     theme: bool,
+    theme_dir_swapped: bool,
     background: bool,
 }
 
@@ -89,6 +94,7 @@ fn classify_notify_event(
     }
     let user_shell_name = user_shell_toml.file_name();
     let user_shell_parent = user_shell_toml.parent();
+    let theme_dir = current_dir.join("theme");
 
     for path in &event.paths {
         let name = path.file_name().and_then(OsStr::to_str);
@@ -99,10 +105,15 @@ fn classify_notify_event(
             flags.theme = true;
             continue;
         }
+        if path == &theme_dir {
+            flags.theme = true;
+            flags.theme_dir_swapped = true;
+            continue;
+        }
         if path.starts_with(current_dir) {
             match name {
                 Some("background") => flags.background = true,
-                Some("theme" | "theme.generation" | "theme.name" | "colors.toml" | "shell.toml") => {
+                Some("theme.generation" | "theme.name" | "colors.toml" | "shell.toml") => {
                     flags.theme = true;
                 }
                 _ => {}
@@ -110,6 +121,25 @@ fn classify_notify_event(
         }
     }
     flags
+}
+
+type FileStatSig = Option<(Option<SystemTime>, u64)>;
+
+fn file_stat_sig(path: &Path) -> FileStatSig {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+fn theme_stat_signature(
+    current_dir: &Path,
+    user_shell_toml: &Path,
+) -> [FileStatSig; 4] {
+    [
+        file_stat_sig(&current_dir.join("theme.generation")),
+        file_stat_sig(&current_dir.join("theme/colors.toml")),
+        file_stat_sig(&current_dir.join("theme/shell.toml")),
+        file_stat_sig(user_shell_toml),
+    ]
 }
 
 fn theme_fingerprint(
@@ -121,6 +151,19 @@ fn theme_fingerprint(
     let theme_shell = std::fs::read_to_string(current_dir.join("theme/shell.toml")).ok();
     let user_shell = std::fs::read_to_string(user_shell_toml).ok();
     (gen_str, colors, theme_shell, user_shell)
+}
+
+fn try_watch_non_recursive(watcher: &mut notify::RecommendedWatcher, dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    match watcher.watch(dir, RecursiveMode::NonRecursive) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::debug!("theme_watch: watch {} failed: {e}", dir.display());
+            false
+        }
+    }
 }
 
 /// Spawn the live theme + wallpaper watcher on the current tokio runtime;
@@ -151,8 +194,14 @@ pub fn spawn_with_config(
 
         let watch_current = current_dir.clone();
         let watch_shell = user_shell_toml.clone();
-        let mut watcher_ok = false;
-        let _watcher = match notify::recommended_watcher(move |res: notify::Result<Event>| {
+        let theme_dir = current_dir.join("theme");
+        let shell_parent = user_shell_toml.parent().map(Path::to_path_buf);
+
+        let mut current_watch_ok = false;
+        let mut theme_watch_ok = false;
+        let mut shell_watch_ok = false;
+
+        let mut watcher = match notify::recommended_watcher(move |res: notify::Result<Event>| {
             if let Ok(ev) = res {
                 let flags = classify_notify_event(&ev, &watch_current, &watch_shell);
                 if flags.theme || flags.background {
@@ -161,26 +210,14 @@ pub fn spawn_with_config(
             }
         }) {
             Ok(mut w) => {
-                // Watch parent dir `~/.local/state/omarchy/current/` non-recursively
-                // so `rm -rf theme && mv next theme` and `ln -nsf ... background`
-                // are observed without losing inode watches.
-                if current_dir.exists() {
-                    if let Err(e) = w.watch(&current_dir, RecursiveMode::NonRecursive) {
-                        tracing::warn!("theme_watch: watch {} failed: {e}", current_dir.display());
-                    } else {
-                        watcher_ok = true;
-                    }
-                }
-                // Watch parent dir of `~/.config/omarchy/shell.toml` non-recursively
-                // so atomic editor saves on shell.toml are observed too.
-                if let Some(shell_parent) = user_shell_toml.parent()
-                    && shell_parent.exists()
-                    && let Err(e) = w.watch(shell_parent, RecursiveMode::NonRecursive)
-                {
-                    tracing::debug!(
-                        "theme_watch: watch {} failed: {e}",
-                        shell_parent.display()
-                    );
+                // Watch `current/` (for `rm -rf theme && mv next theme`,
+                // `theme.generation`, `background`), `current/theme/` (for
+                // in-place `colors.toml`/`shell.toml` edits), and parent dir
+                // of `~/.config/omarchy/shell.toml`.
+                current_watch_ok = try_watch_non_recursive(&mut w, &current_dir);
+                theme_watch_ok = try_watch_non_recursive(&mut w, &theme_dir);
+                if let Some(sp) = shell_parent.as_deref() {
+                    shell_watch_ok = try_watch_non_recursive(&mut w, sp);
                 }
                 Some(w)
             }
@@ -191,6 +228,7 @@ pub fn spawn_with_config(
         };
 
         let mut last_bg = current_background_in(&current_dir);
+        let mut last_stat = theme_stat_signature(&current_dir, &user_shell_toml);
         let mut last_fp = theme_fingerprint(&current_dir, &user_shell_toml);
         let mut pending = DirtyFlags::default();
         let mut debounce_deadline: Option<tokio::time::Instant> = None;
@@ -208,6 +246,7 @@ pub fn spawn_with_config(
                 break;
             }
 
+            let all_watches_ok = current_watch_ok && theme_watch_ok && shell_watch_ok;
             let debounce_sleep = async {
                 match debounce_deadline {
                     Some(d) => tokio::time::sleep_until(d).await,
@@ -222,6 +261,7 @@ pub fn spawn_with_config(
                     match maybe_flags {
                         Some(f) => {
                             pending.theme |= f.theme;
+                            pending.theme_dir_swapped |= f.theme_dir_swapped;
                             pending.background |= f.background;
                             debounce_deadline = Some(tokio::time::Instant::now() + debounce);
                         }
@@ -233,12 +273,22 @@ pub fn spawn_with_config(
                     debounce_deadline = None;
                     let emit = std::mem::take(&mut pending);
 
+                    if emit.theme_dir_swapped
+                        && let Some(w) = watcher.as_mut()
+                    {
+                        // Re-attach watch to the newly moved-in `current/theme` inode
+                        // so subsequent in-place `colors.toml` edits stay observed.
+                        let _ = w.unwatch(&theme_dir);
+                        theme_watch_ok = try_watch_non_recursive(w, &theme_dir);
+                    }
+
                     if emit.theme {
                         let fp = theme_fingerprint(&current_dir, &user_shell_toml);
                         // Only emit when `colors.toml` is readable (avoid flashing
                         // mid-`rm -rf && mv` swap) and content actually changed.
                         if fp.1.is_some() && fp != last_fp {
                             last_fp = fp;
+                            last_stat = theme_stat_signature(&current_dir, &user_shell_toml);
                             if tx.send(ThemeEvent::Theme).await.is_err() {
                                 break;
                             }
@@ -259,6 +309,22 @@ pub fn spawn_with_config(
                 }
 
                 _ = bg_ticker.tick() => {
+                    // Retry attaching any watch whose directory did not exist earlier.
+                    if let Some(w) = watcher.as_mut() {
+                        if !current_watch_ok {
+                            current_watch_ok = try_watch_non_recursive(w, &current_dir);
+                        }
+                        if !theme_watch_ok {
+                            theme_watch_ok = try_watch_non_recursive(w, &theme_dir);
+                        }
+                        if !shell_watch_ok
+                            && let Some(sp) = shell_parent.as_deref()
+                        {
+                            shell_watch_ok = try_watch_non_recursive(w, sp);
+                        }
+                    }
+
+                    // 5 s fallback `readlink` poll for `current/background`.
                     let next_bg = current_background_in(&current_dir);
                     if next_bg != last_bg {
                         last_bg = next_bg.clone();
@@ -268,12 +334,27 @@ pub fn spawn_with_config(
                             break;
                         }
                     }
+
+                    // 5 s fallback mtime/size check for `shell.toml` & theme files
+                    // so changes still reload even if an inotify watch failed.
+                    let next_stat = theme_stat_signature(&current_dir, &user_shell_toml);
+                    if next_stat != last_stat {
+                        last_stat = next_stat;
+                        let fp = theme_fingerprint(&current_dir, &user_shell_toml);
+                        if fp.1.is_some() && fp != last_fp {
+                            last_fp = fp;
+                            if tx.send(ThemeEvent::Theme).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
                 }
 
-                _ = colors_ticker.tick(), if !watcher_ok => {
+                _ = colors_ticker.tick(), if !all_watches_ok => {
                     let fp = theme_fingerprint(&current_dir, &user_shell_toml);
-                    if fp != last_fp && fp.1.is_some() {
+                    if fp.1.is_some() && fp != last_fp {
                         last_fp = fp;
+                        last_stat = theme_stat_signature(&current_dir, &user_shell_toml);
                         if tx.send(ThemeEvent::Theme).await.is_err() {
                             break;
                         }
@@ -302,8 +383,11 @@ mod tests {
             "background = \"#101010\"\nforeground = \"#eeeeee\"\naccent = \"#89b4fa\"\n",
         )
         .unwrap();
-        std::fs::write(theme_dir.join("shell.toml"), "[font]\nbase-size = 14\n[spacing]\nscale = 1.25\n")
-            .unwrap();
+        std::fs::write(
+            theme_dir.join("shell.toml"),
+            "[font]\nbase-size = 14\n[spacing]\nscale = 1.25\n",
+        )
+        .unwrap();
         std::fs::write(current.join("theme.name"), "test-dark\n").unwrap();
 
         let user_shell = d.path().join("shell.toml");
@@ -344,7 +428,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watcher_detects_rm_mv_theme_swap_shell_toml_and_bg_symlink() {
+    async fn watcher_detects_rm_mv_theme_swap_inplace_colors_shell_toml_and_bg_symlink() {
         let d = tempfile::tempdir().unwrap();
         let current = d.path().join("current");
         let theme = current.join("theme");
@@ -368,13 +452,20 @@ mod tests {
             current.clone(),
             user_shell.clone(),
             Duration::from_millis(60),
-            Duration::from_millis(120),
-            Duration::from_secs(30),
+            Duration::from_secs(60), // long poll so inotify paths are genuinely exercised
+            Duration::from_secs(60),
         );
-        // Let watcher register inotify descriptors.
         tokio::time::sleep(Duration::from_millis(80)).await;
 
-        // 1. Simulate `omarchy-theme-set`: rm -rf theme && mv next theme + write theme.generation
+        // 1. In-place edit to `current/theme/colors.toml` (before any dir swap)
+        std::fs::write(theme.join("colors.toml"), "background = \"#111111\"\n").unwrap();
+        let ev0 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for in-place colors.toml Theme event")
+            .unwrap();
+        assert_eq!(ev0, ThemeEvent::Theme);
+
+        // 2. Simulate `omarchy-theme-set`: rm -rf theme && mv next theme + write theme.generation
         let next = d.path().join("next-theme");
         std::fs::create_dir(&next).unwrap();
         std::fs::write(next.join("colors.toml"), "background = \"#222222\"\n").unwrap();
@@ -384,11 +475,19 @@ mod tests {
 
         let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
-            .expect("timed out waiting for Theme event")
+            .expect("timed out waiting for Theme event after rm+mv")
             .unwrap();
         assert_eq!(ev, ThemeEvent::Theme);
 
-        // 2. Symlink swap of background to bg2.png
+        // 3. In-place edit to `current/theme/colors.toml` AFTER the rm+mv swap
+        std::fs::write(theme.join("colors.toml"), "background = \"#333333\"\n").unwrap();
+        let ev_post = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for post-swap in-place colors.toml Theme event")
+            .unwrap();
+        assert_eq!(ev_post, ThemeEvent::Theme);
+
+        // 4. Symlink swap of background to bg2.png
         let tmp_link = current.join(".background.tmp");
         symlink(&bg2, &tmp_link).unwrap();
         std::fs::rename(&tmp_link, current.join("background")).unwrap();
@@ -399,7 +498,7 @@ mod tests {
             .unwrap();
         assert_eq!(ev2, ThemeEvent::Background(std::fs::canonicalize(&bg2).unwrap()));
 
-        // 3. Updating ~/.config/omarchy/shell.toml triggers Theme event
+        // 5. Updating ~/.config/omarchy/shell.toml triggers Theme event
         std::fs::write(&user_shell, "[font]\nbase-size = 14\n").unwrap();
         let ev3 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
@@ -407,11 +506,43 @@ mod tests {
             .unwrap();
         assert_eq!(ev3, ThemeEvent::Theme);
 
-        // 4. Symlink pointing to video is skipped cleanly (no event, no crash)
+        // 6. Symlink pointing to video is skipped cleanly (no event, no crash)
         let tmp_vid = current.join(".background.vid");
         symlink(&vid, &tmp_vid).unwrap();
         std::fs::rename(&tmp_vid, current.join("background")).unwrap();
         let none = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await;
         assert!(none.is_err(), "video background must not emit Background event");
+    }
+
+    #[tokio::test]
+    async fn fallback_poll_detects_late_created_shell_toml() {
+        let d = tempfile::tempdir().unwrap();
+        let current = d.path().join("current");
+        let theme = current.join("theme");
+        std::fs::create_dir_all(&theme).unwrap();
+        std::fs::write(theme.join("colors.toml"), "background = \"#010101\"\n").unwrap();
+
+        // Parent dir of user_shell does NOT exist when watcher starts, so inotify
+        // cannot watch it initially — the fallback poll must still catch edits!
+        let missing_config_dir = d.path().join("late-config");
+        let user_shell = missing_config_dir.join("shell.toml");
+
+        let mut rx = spawn_with_config(
+            current,
+            user_shell.clone(),
+            Duration::from_millis(40),
+            Duration::from_millis(80),
+            Duration::from_secs(30),
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        std::fs::create_dir_all(&missing_config_dir).unwrap();
+        std::fs::write(&user_shell, "[font]\nbase-size = 16\n").unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("fallback poll should detect late-created shell.toml")
+            .unwrap();
+        assert_eq!(ev, ThemeEvent::Theme);
     }
 }

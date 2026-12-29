@@ -59,6 +59,17 @@ impl State {
         self.inspector.close()
     }
 
+    /// Clear all transient hover state across cards (e.g. when privacy turns on).
+    pub fn clear_hover(&mut self) {
+        self.swarm.clear_hover();
+        self.sessions.hovered = None;
+        self.sessions.hovered_key = None;
+        self.sessions.hovered_provider_toggle = None;
+        self.sessions.hovered_member = None;
+        self.recent.hovered = None;
+        self.preview.clear_all();
+    }
+
     /// Sync the Activity heatmap cell/provider filter into RECENT TASKS.
     pub fn set_activity_filter(&mut self, cell: Option<usize>, provider: Option<String>) {
         self.recent.activity_cell = cell;
@@ -75,6 +86,7 @@ impl State {
             self.inspector.close();
         }
         if privacy {
+            self.swarm.clear_hover();
             self.preview.enabled = false;
             self.preview.clear_all();
         } else {

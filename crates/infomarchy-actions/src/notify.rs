@@ -5,7 +5,6 @@
 //! once allowed. Clicking the notification invokes `overlay toggle` via IPC.
 
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
@@ -16,8 +15,6 @@ use infomarchy_core::{
     ActionResult, AiSession, DashboardSettings, NotificationEvent, TrackedSession,
 };
 use notify_rust::{Notification, NotificationResponse, Timeout};
-
-use crate::settings_store::SettingsStore;
 
 /// 7-day notification dedup window (`InfoSettings.qml`).
 pub const CLAIM_WINDOW_MS: i64 = 7 * 86_400_000;
@@ -272,6 +269,25 @@ pub fn claim_notification_event(settings: &mut DashboardSettings, key: &str, now
     true
 }
 
+fn is_event_eligible(
+    event: &NotificationEvent,
+    settings: &DashboardSettings,
+    now_ms: i64,
+    local_hour: u8,
+) -> bool {
+    if let Some(ak) = event.attention_key.as_deref()
+        && !attention_visible(settings, ak, now_ms)
+    {
+        return false;
+    }
+    if !notifications_allowed(settings, &event.provider, local_hour) {
+        return false;
+    }
+    !event.key.is_empty()
+        && event.key.len() <= MAX_CLAIM_KEY_LEN
+        && !is_claimed(settings, &event.key, now_ms)
+}
+
 /// Events eligible for delivery right now (unclaimed within 7d, provider
 /// enabled, attention not snoozed/dismissed, and outside quiet hours).
 /// Pure read-only filter — does not claim keys.
@@ -287,21 +303,32 @@ pub fn deliverable<'a>(
     events
         .iter()
         .take(MAX_DISPATCH_PER_TICK)
-        .filter(|e| {
-            if let Some(ak) = e.attention_key.as_deref()
-                && !attention_visible(settings, ak, now)
-            {
-                return false;
-            }
-            if !notification_provider_enabled(settings, &e.provider) {
-                return false;
-            }
-            if e.key.is_empty() || e.key.len() > MAX_CLAIM_KEY_LEN || is_claimed(settings, &e.key, now) {
-                return false;
-            }
-            true
-        })
+        .filter(|e| is_event_eligible(e, settings, now, local_hour))
         .collect()
+}
+
+/// Filter and claim eligible notification events in exact `Infomarchy.qml` order:
+/// muted, provider-disabled, quiet-hours, and demo-mode events are skipped
+/// **unclaimed** so they can still notify once allowed.
+pub fn claim_deliverable<'a>(
+    events: &'a [NotificationEvent],
+    settings: &mut DashboardSettings,
+    now_ms: i64,
+    local_hour: u8,
+    demo_mode: bool,
+) -> Vec<&'a NotificationEvent> {
+    if demo_mode || !settings.notifications_enabled || settings.in_quiet_hours(local_hour) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for event in events.iter().take(MAX_DISPATCH_PER_TICK) {
+        if is_event_eligible(event, settings, now_ms, local_hour)
+            && claim_notification_event(settings, &event.key, now_ms)
+        {
+            out.push(event);
+        }
+    }
+    out
 }
 
 /// Invoke `overlay toggle` on the daemon Unix socket (called when a desktop
@@ -355,83 +382,11 @@ pub async fn send(title: &str, body: &str, urgency: Urgency) -> ActionResult {
     }
 }
 
-/// Full dispatch pipeline (`Infomarchy.qml` `dispatchNotifications`):
-/// checks mute, provider filter, and quiet hours **before** claiming each key
-/// (skipped events remain unclaimed!), persists `settings` via `store` when
-/// keys are claimed, and sends surviving notifications via `send`.
-pub async fn dispatch_events(
-    events: &[NotificationEvent],
-    settings: &mut DashboardSettings,
-    store: Option<&SettingsStore>,
-    now_ms: i64,
-    local_hour: u8,
-    demo_mode: bool,
-) -> usize {
-    dispatch_events_with(events, settings, store, now_ms, local_hour, demo_mode, |title, body, urg| {
-        async move { send(&title, &body, urg).await }
-    })
-    .await
-}
-
-/// Testable version of [`dispatch_events`] with an injectable notification sender.
-pub async fn dispatch_events_with<F, Fut>(
-    events: &[NotificationEvent],
-    settings: &mut DashboardSettings,
-    store: Option<&SettingsStore>,
-    now_ms: i64,
-    local_hour: u8,
-    demo_mode: bool,
-    mut sender: F,
-) -> usize
-where
-    F: FnMut(String, String, Urgency) -> Fut,
-    Fut: Future<Output = ActionResult>,
-{
-    if demo_mode {
-        return 0;
-    }
-    let mut delivered = 0usize;
-    let mut claimed_any = false;
-    for event in events.iter().take(MAX_DISPATCH_PER_TICK) {
-        // 1. Attention snooze/dismiss check BEFORE claiming
-        if let Some(ak) = event.attention_key.as_deref()
-            && !attention_visible(settings, ak, now_ms)
-        {
-            continue;
-        }
-        // 2. Global + provider + quiet-hours check BEFORE claiming
-        if !notifications_allowed(settings, &event.provider, local_hour) {
-            continue;
-        }
-        // 3. 7-day dedup claim
-        if !claim_notification_event(settings, &event.key, now_ms) {
-            continue;
-        }
-        claimed_any = true;
-        let title = plain_text(
-            if event.title.is_empty() { "Infomarchy" } else { &event.title },
-            100,
-        );
-        let body = plain_text(
-            if event.body.is_empty() { "AI session changed" } else { &event.body },
-            240,
-        );
-        let _ = sender(title, body, event.urgency).await;
-        delivered += 1;
-    }
-    if claimed_any
-        && let Some(s) = store
-        && let Err(e) = s.save(settings)
-    {
-        tracing::warn!("persisting notification claim store failed: {e}");
-    }
-    delivered
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ipc::{IpcRequest, serve};
+    use crate::settings_store::SettingsStore;
 
     fn sample_session() -> AiSession {
         AiSession {
@@ -596,8 +551,8 @@ mod tests {
         assert!(!pruned.attention_muted.contains_key("lapsed"));
     }
 
-    #[tokio::test]
-    async fn muted_and_quiet_events_are_skipped_unclaimed_and_deliver_later() {
+    #[test]
+    fn muted_and_quiet_events_are_skipped_unclaimed_and_deliver_later() {
         // Test invariant #81
         let d = tempfile::tempdir().unwrap();
         let store = SettingsStore::at(d.path().join("dashboard.json"));
@@ -620,81 +575,40 @@ mod tests {
         };
 
         // 1. Quiet hours (23:00): skipped WITHOUT claiming
-        let mut sent = Vec::new();
-        let n = dispatch_events_with(
-            std::slice::from_ref(&ev),
-            &mut settings,
-            Some(&store),
-            now,
-            23,
-            false,
-            |t, b, _| {
-                sent.push((t, b));
-                async { ActionResult::ok("sent") }
-            },
-        )
-        .await;
-        assert_eq!(n, 0);
-        assert!(sent.is_empty());
+        assert!(claim_deliverable(std::slice::from_ref(&ev), &mut settings, now, 23, false).is_empty());
         assert!(!settings.notification_events.contains_key(&ev.key));
 
         // 2. Snoozed during daytime (14:00): still skipped WITHOUT claiming
         snooze_attention(&mut settings, ak, now);
-        let n = dispatch_events_with(
-            std::slice::from_ref(&ev),
-            &mut settings,
-            Some(&store),
-            now + 60_000,
-            14,
-            false,
-            |t, b, _| {
-                sent.push((t, b));
-                async { ActionResult::ok("sent") }
-            },
-        )
-        .await;
-        assert_eq!(n, 0);
+        assert!(
+            claim_deliverable(std::slice::from_ref(&ev), &mut settings, now + 60_000, 14, false)
+                .is_empty()
+        );
         assert!(!settings.notification_events.contains_key(&ev.key));
 
         // 3. Once snooze lapses, event delivers and gets claimed + persisted!
-        let n = dispatch_events_with(
-            std::slice::from_ref(&ev),
-            &mut settings,
-            Some(&store),
-            now + SNOOZE_MS,
-            14,
-            false,
-            |t, b, _| {
-                sent.push((t, b));
-                async { ActionResult::ok("sent") }
-            },
-        )
-        .await;
-        assert_eq!(n, 1);
-        assert_eq!(sent.len(), 1);
+        let delivered =
+            claim_deliverable(std::slice::from_ref(&ev), &mut settings, now + SNOOZE_MS, 14, false);
+        assert_eq!(delivered.len(), 1);
         assert!(settings.notification_events.contains_key(&ev.key));
+        store.save(&settings).unwrap();
         assert!(store.load().notification_events.contains_key(&ev.key));
 
         // 4. Subsequent poll with same key is deduped
-        let n = dispatch_events_with(
-            std::slice::from_ref(&ev),
-            &mut settings,
-            Some(&store),
-            now + SNOOZE_MS + 3000,
-            14,
-            false,
-            |t, b, _| {
-                sent.push((t, b));
-                async { ActionResult::ok("sent") }
-            },
-        )
-        .await;
-        assert_eq!(n, 0);
-        assert_eq!(sent.len(), 1);
+        assert!(
+            claim_deliverable(
+                std::slice::from_ref(&ev),
+                &mut settings,
+                now + SNOOZE_MS + 3000,
+                14,
+                false
+            )
+            .is_empty()
+        );
     }
 
-    #[tokio::test]
-    async fn deliverable_respects_provider_mute_and_demo_mode_skips_all() {
+    #[test]
+    fn deliverable_respects_provider_mute_and_demo_mode_skips_all() {
         let mut settings = DashboardSettings {
             notifications_enabled: true,
             ..Default::default()
@@ -722,12 +636,8 @@ mod tests {
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].provider, "claude");
 
-        // Demo mode never dispatches and never claims
-        let n = dispatch_events_with(&list, &mut settings, None, now, 12, true, |_, _, _| async {
-            ActionResult::ok("sent")
-        })
-        .await;
-        assert_eq!(n, 0);
+        // Demo mode never delivers and never claims
+        assert!(claim_deliverable(&list, &mut settings, now, 12, true).is_empty());
         assert!(settings.notification_events.is_empty());
     }
 

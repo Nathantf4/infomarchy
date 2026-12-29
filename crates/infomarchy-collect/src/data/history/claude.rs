@@ -111,8 +111,16 @@ pub fn read(ctx: &CollectContext, state: &mut HistoryState, out: &mut HistoryOut
         return;
     }
     let Some((line_count, entries)) = parse_claude_file(&path, ctx) else {
-        state.claude = None;
-        out.providers.claude = ProviderHistory { present: false, ..Default::default() };
+        // Do NOT clear or overwrite cache on transient read error; preserve prior
+        // cached entry (with its old sig) so the next tick retries.
+        if let Some((ref p, ref home, _, line_count, ref entries)) = state.claude
+            && p == &path
+            && home == &ctx.home
+        {
+            replay_claude(line_count, entries, ctx, out);
+        } else {
+            out.providers.claude = ProviderHistory { present: false, ..Default::default() };
+        }
         return;
     };
     replay_claude(line_count, &entries, ctx, out);

@@ -1,7 +1,7 @@
 //! Daemon side. Each connection: read one JSON line (≤64 KiB, bounded timeout),
-//! forward to the daemon via an mpsc channel with a oneshot reply, write one
-//! JSON line. Transient `accept()` errors (such as `EMFILE`) are logged and
-//! backed off rather than terminating the server.
+//! forward to the daemon via an mpsc channel with a bounded oneshot reply,
+//! write one JSON line. Transient `accept()` errors (such as `EMFILE`) are
+//! logged and backed off rather than terminating the server.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -13,9 +13,14 @@ use tokio::net::UnixListener;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
 /// Maximum simultaneous in-flight IPC client handlers.
-pub const MAX_CONCURRENT_CONNS: usize = 32;
-/// Deadline for a connected client to finish sending its newline-terminated command.
-pub const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(2);
+pub const MAX_CONCURRENT_CONNS: usize = 64;
+/// Deadline for a local Unix-socket client to finish sending its newline-terminated command.
+/// Kept tight (500 ms) so even a burst of stalled/silent peers drains well within a
+/// healthy CLI client's 5 s deadline.
+pub const CLIENT_READ_TIMEOUT: Duration = Duration::from_millis(500);
+/// Deadline for the daemon/UI to accept and answer an IPC command so a wedged UI
+/// can never pin IPC handler slots forever.
+pub const APP_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Deadline for writing the response line back to a client.
 pub const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Backoff after a transient `accept()` error (e.g. `EMFILE` / `ENFILE`).
@@ -50,8 +55,17 @@ pub async fn bind(path: &Path) -> std::io::Result<UnixListener> {
 
 /// Serve requests on an already-bound listener until `tx` is closed.
 /// Never terminates on transient `accept()` errors; enforces bounded concurrency
-/// and per-client read/write timeouts.
+/// and per-client read/reply/write timeouts.
 pub async fn serve_bound(listener: UnixListener, tx: mpsc::Sender<IpcRequest>) -> std::io::Result<()> {
+    serve_bound_with_timeouts(listener, tx, CLIENT_READ_TIMEOUT, APP_REPLY_TIMEOUT).await
+}
+
+async fn serve_bound_with_timeouts(
+    listener: UnixListener,
+    tx: mpsc::Sender<IpcRequest>,
+    read_timeout: Duration,
+    reply_timeout: Duration,
+) -> std::io::Result<()> {
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     loop {
         let permit = tokio::select! {
@@ -82,14 +96,18 @@ pub async fn serve_bound(listener: UnixListener, tx: mpsc::Sender<IpcRequest>) -
             let (read, mut write) = stream.into_split();
             let mut line = String::new();
             let mut reader = BufReader::new(read.take(MAX_REQUEST_BYTES as u64));
-            let resp = match tokio::time::timeout(CLIENT_READ_TIMEOUT, reader.read_line(&mut line)).await {
+            let resp = match tokio::time::timeout(read_timeout, reader.read_line(&mut line)).await {
                 Ok(Ok(_)) => match serde_json::from_str::<IpcCommand>(line.trim()) {
                     Ok(command) => {
                         let (reply, rx) = oneshot::channel();
-                        if tx.send(IpcRequest { command, reply }).await.is_err() {
-                            IpcResponse::err("daemon shutting down")
-                        } else {
-                            rx.await.unwrap_or_else(|_| IpcResponse::err("no reply"))
+                        match tokio::time::timeout(reply_timeout, tx.send(IpcRequest { command, reply })).await {
+                            Ok(Ok(())) => match tokio::time::timeout(reply_timeout, rx).await {
+                                Ok(Ok(resp)) => resp,
+                                Ok(Err(_)) => IpcResponse::err("no reply"),
+                                Err(_) => IpcResponse::err("daemon reply timed out"),
+                            },
+                            Ok(Err(_)) => IpcResponse::err("daemon shutting down"),
+                            Err(_) => IpcResponse::err("daemon busy"),
                         }
                     }
                     Err(e) => IpcResponse::err(format!("bad request: {e}")),
@@ -158,5 +176,62 @@ mod tests {
             .expect("server exits when rx dropped")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn burst_of_stalled_clients_does_not_starve_ping() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("burst.sock");
+        let listener = bind(&sock).await.unwrap();
+        let (tx, mut rx) = mpsc::channel::<IpcRequest>(32);
+        let srv = tokio::spawn(serve_bound(listener, tx));
+        let responder = tokio::spawn(async move {
+            while let Some(req) = rx.recv().await {
+                let _ = req.reply.send(IpcResponse::ok());
+            }
+        });
+
+        // Open 100 silent clients (exceeding MAX_CONCURRENT_CONNS = 64).
+        let mut stalled = Vec::with_capacity(100);
+        for _ in 0..100 {
+            if let Ok(s) = tokio::net::UnixStream::connect(&sock).await {
+                stalled.push(s);
+            }
+        }
+        // A healthy ping must still succeed well inside the 5 s client timeout.
+        let resp = crate::ipc::send(&sock, &IpcCommand::Ping).await.expect("ping must not starve");
+        assert!(resp.ok);
+
+        drop(stalled);
+        responder.abort();
+        let _ = responder.await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+    }
+
+    #[tokio::test]
+    async fn wedged_app_reply_times_out_cleanly() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("wedged.sock");
+        let listener = bind(&sock).await.unwrap();
+        let (tx, mut rx) = mpsc::channel::<IpcRequest>(4);
+        let srv = tokio::spawn(serve_bound_with_timeouts(
+            listener,
+            tx,
+            CLIENT_READ_TIMEOUT,
+            Duration::from_millis(150),
+        ));
+        // Hold the incoming request without replying to simulate a wedged UI.
+        let holder = tokio::spawn(async move {
+            let _held = rx.recv().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let resp = crate::ipc::send(&sock, &IpcCommand::Ping).await.unwrap();
+        assert!(!resp.ok);
+        assert!(resp.error.as_deref().unwrap_or("").contains("timed out"));
+
+        holder.abort();
+        let _ = holder.await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
     }
 }

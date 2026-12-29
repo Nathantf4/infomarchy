@@ -101,8 +101,9 @@ impl TokenUsage {
 pub struct RecentDay {
     /// `YYYY-MM-DD` local day.
     pub date: String,
-    /// Tokens (historical name kept for compatibility; also accepts `tokens`
-    /// and `totalTokens` emitted by OpenCode / TS snapshots).
+    /// Daily token total. Normalized to `messageCount` across all providers
+    /// (including OpenCode, where TS emitted `tokens`); deserialization accepts
+    /// `messageCount`, `tokens`, and `totalTokens` so TS snapshots load losslessly.
     #[serde(alias = "tokens", alias = "totalTokens")]
     pub message_count: u64,
 }

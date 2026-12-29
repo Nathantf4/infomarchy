@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use infomarchy_core::providers::ProviderHistory;
 use infomarchy_core::redact::safe_prompt;
@@ -73,61 +73,35 @@ fn replay_opencode(cached: &CachedSqliteHistory, ctx: &CollectContext, out: &mut
     };
 }
 
-/// Read OpenCode prompt history from `db_path` (cached by DB + WAL `(mtime, len, ino)` + `start7`).
-pub fn read_from(
+struct OpencodeQueryResult {
+    count_timestamps: Vec<i64>,
+    recent: Vec<CachedPrompt>,
+    prompts: u64,
+    sessions: u64,
+    totals: (u64, u64),
+}
+
+fn query_opencode_db(
     db_path: &Path,
+    start7: i64,
+    identity: &str,
+    cached_totals: Option<&(String, u64, u64)>,
     ctx: &CollectContext,
-    state: &mut HistoryState,
-    out: &mut HistoryOutput,
-) {
-    let Some(sig) = sqlite_sig(db_path) else {
-        state.opencode = None;
-        out.providers.opencode = ProviderHistory { present: false, ..Default::default() };
-        return;
-    };
-    let start7 = out.heatmap.start;
-    if let Some(ref cached) = state.opencode
-        && cached.path == db_path
-        && cached.sig == sig
-        && cached.start7 == start7
-    {
-        replay_opencode(cached, ctx, out);
-        return;
-    }
-
-    let Ok(meta) = std::fs::symlink_metadata(db_path) else {
-        out.providers.opencode = ProviderHistory { present: false, ..Default::default() };
-        return;
-    };
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let identity = format!("{}:{mtime_ms}", meta.len());
-
+) -> rusqlite::Result<OpencodeQueryResult> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(db) = Connection::open_with_flags(db_path, flags) else {
-        out.providers.opencode = ProviderHistory {
-            present: true,
-            prompts: Some(0),
-            sessions: Some(0),
-            ..Default::default()
-        };
-        return;
-    };
+    let db = Connection::open_with_flags(db_path, flags)?;
     let _ = db.busy_timeout(Duration::from_millis(250));
 
     // 1. Heatmap + counts over last 7 days
     let mut count_timestamps = Vec::new();
-    if let Ok(mut stmt) = db.prepare(
-        "SELECT time_created AS ts FROM message
-          WHERE time_created >= ?1 AND json_valid(data)
-            AND json_extract(data, '$.role') = 'user'",
-    ) && let Ok(mut rows) = stmt.query([start7])
     {
-        while let Ok(Some(row)) = rows.next() {
+        let mut stmt = db.prepare(
+            "SELECT time_created AS ts FROM message
+              WHERE time_created >= ?1 AND json_valid(data)
+                AND json_extract(data, '$.role') = 'user'",
+        )?;
+        let mut rows = stmt.query([start7])?;
+        while let Some(row) = rows.next()? {
             let Ok(ts) = row.get::<_, i64>(0) else {
                 continue;
             };
@@ -137,26 +111,28 @@ pub fn read_from(
         }
     }
 
-    // 2. Recent prompt rows (up to 2000). P1-6: skip individual undecodable rows.
+    // 2. Recent prompt rows (up to 2000). P1-6: skip individual undecodable rows,
+    //    while propagating SQLite lock/step errors via `rows.next()?`.
     let mut prompts = 0_u64;
     let mut sessions = HashSet::new();
     let mut recent = Vec::new();
-    if let Ok(mut stmt) = db.prepare(
-        "SELECT m.session_id AS session, m.time_created AS ts, s.directory AS project,
-           (SELECT json_extract(p.data, '$.text')
-              FROM part p
-             WHERE p.message_id = m.id AND json_valid(p.data)
-               AND json_extract(p.data, '$.type') = 'text'
-             ORDER BY p.time_created, p.id LIMIT 1) AS text
-           FROM message m
-           JOIN session s ON s.id = m.session_id
-          WHERE m.time_created >= ?1 AND json_valid(m.data)
-            AND json_extract(m.data, '$.role') = 'user'
-          ORDER BY m.time_created DESC, m.id DESC
-          LIMIT 2000",
-    ) && let Ok(mut rows) = stmt.query([start7])
     {
-        while let Ok(Some(row)) = rows.next() {
+        let mut stmt = db.prepare(
+            "SELECT m.session_id AS session, m.time_created AS ts, s.directory AS project,
+               (SELECT json_extract(p.data, '$.text')
+                  FROM part p
+                 WHERE p.message_id = m.id AND json_valid(p.data)
+                   AND json_extract(p.data, '$.type') = 'text'
+                 ORDER BY p.time_created, p.id LIMIT 1) AS text
+               FROM message m
+               JOIN session s ON s.id = m.session_id
+              WHERE m.time_created >= ?1 AND json_valid(m.data)
+                AND json_extract(m.data, '$.role') = 'user'
+              ORDER BY m.time_created DESC, m.id DESC
+              LIMIT 2000",
+        )?;
+        let mut rows = stmt.query([start7])?;
+        while let Some(row) = rows.next()? {
             let Ok(raw_session_opt) = row.get::<_, Option<String>>(0) else {
                 continue;
             };
@@ -189,39 +165,97 @@ pub fn read_from(
         }
     }
 
-    // 3. Lifetime totals cached by file size:mtime
-    let (total_prompts, total_sessions) = match &state.opencode_totals {
-        Some((cached_id, p, s)) if cached_id == &identity => (*p, *s),
+    // 3. Lifetime totals cached by DB + WAL signature (never cache on query error)
+    let totals = match cached_totals {
+        Some((cached_id, p, s)) if cached_id == identity => (*p, *s),
         _ => {
-            let (p, s) = db
-                .query_row(
-                    "SELECT COUNT(*) AS prompts, COUNT(DISTINCT session_id) AS sessions
-                       FROM message WHERE json_valid(data) AND json_extract(data, '$.role') = 'user'",
-                    [],
-                    |r| Ok((r.get::<_, i64>(0).unwrap_or(0), r.get::<_, i64>(1).unwrap_or(0))),
-                )
-                .unwrap_or((0, 0));
-            let p = p.max(0) as u64;
-            let s = s.max(0) as u64;
-            state.opencode_totals = Some((identity, p, s));
-            (p, s)
+            let (p, s) = db.query_row(
+                "SELECT COUNT(*) AS prompts, COUNT(DISTINCT session_id) AS sessions
+                   FROM message WHERE json_valid(data) AND json_extract(data, '$.role') = 'user'",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )?;
+            (p.max(0) as u64, s.max(0) as u64)
         }
     };
 
-    let entry = CachedSqliteHistory {
-        path: db_path.to_path_buf(),
-        sig,
-        start7,
+    Ok(OpencodeQueryResult {
         count_timestamps,
         recent,
-        prompts: prompts.max(total_prompts),
-        sessions: (sessions.len() as u64).max(total_sessions),
+        prompts: prompts.max(totals.0),
+        sessions: (sessions.len() as u64).max(totals.1),
+        totals,
+    })
+}
+
+/// Read OpenCode prompt history from `db_path` (cached by DB + WAL `(mtime, len, ino)` + `start7`).
+pub fn read_from(
+    db_path: &Path,
+    ctx: &CollectContext,
+    state: &mut HistoryState,
+    out: &mut HistoryOutput,
+) {
+    let Some(sig) = sqlite_sig(db_path) else {
+        state.opencode = None;
+        state.opencode_totals = None;
+        out.providers.opencode = ProviderHistory { present: false, ..Default::default() };
+        return;
     };
-    replay_opencode(&entry, ctx, out);
-    state.opencode = Some(entry);
+    let start7 = out.heatmap.start;
+    if let Some(ref cached) = state.opencode
+        && cached.path == db_path
+        && cached.sig == sig
+        && cached.start7 == start7
+    {
+        replay_opencode(cached, ctx, out);
+        return;
+    }
+
+    let identity = format!(
+        "{}:{}:{}:{:?}",
+        sig.db.len,
+        sig.db.mtime_sec,
+        sig.db.mtime_nsec,
+        sig.wal.map(|w| (w.len, w.mtime_sec, w.mtime_nsec))
+    );
+
+    match query_opencode_db(db_path, start7, &identity, state.opencode_totals.as_ref(), ctx) {
+        Ok(res) => {
+            state.opencode_totals = Some((identity, res.totals.0, res.totals.1));
+            let entry = CachedSqliteHistory {
+                path: db_path.to_path_buf(),
+                sig,
+                start7,
+                count_timestamps: res.count_timestamps,
+                recent: res.recent,
+                prompts: res.prompts,
+                sessions: res.sessions,
+            };
+            replay_opencode(&entry, ctx, out);
+            state.opencode = Some(entry);
+        }
+        Err(_) => {
+            // Do NOT cache failed/locked reads or poison opencode_totals; preserve
+            // prior cached entry (keeping old sig) so the next tick retries.
+            if let Some(ref cached) = state.opencode
+                && cached.path == db_path
+            {
+                replay_opencode(cached, ctx, out);
+            } else {
+                out.providers.opencode = ProviderHistory {
+                    present: true,
+                    prompts: Some(0),
+                    sessions: Some(0),
+                    ..Default::default()
+                };
+            }
+        }
+    }
 }
 
 /// Read up to 20,000 assistant token rows from `opencode.db` for `usage.rs`.
+/// Returns `None` on any SQLite open/prepare/query/step/lock error so callers
+/// never cache empty or partial results.
 pub fn read_usage_rows(db_path: &Path) -> Option<Vec<OpencodeUsageRow>> {
     if !is_real_file(db_path) {
         return None;
@@ -247,33 +281,40 @@ pub fn read_usage_rows(db_path: &Path) -> Option<Vec<OpencodeUsageRow>> {
               LIMIT 20000",
         )
         .ok()?;
-    let rows_iter = stmt
-        .query_map([], |row| {
-            let non_neg = |idx: usize| -> u64 {
-                row.get::<_, Option<f64>>(idx)
-                    .ok()
-                    .flatten()
-                    .filter(|n| n.is_finite() && *n >= 0.0)
-                    .map(|n| n as u64)
-                    .unwrap_or(0)
-            };
-            Ok(OpencodeUsageRow {
-                provider: row.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                model: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                ts: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                session: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                input: non_neg(4),
-                output: non_neg(5),
-                reasoning: non_neg(6),
-                cache_read: non_neg(7),
-                cache_write: non_neg(8),
-            })
-        })
-        .ok()?;
-
+    let mut rows = stmt.query([]).ok()?;
     let mut out = Vec::new();
-    for r in rows_iter.flatten() {
-        out.push(r);
+    while let Some(row) = rows.next().ok()? {
+        let Ok(provider_opt) = row.get::<_, Option<String>>(0) else {
+            continue;
+        };
+        let Ok(model_opt) = row.get::<_, Option<String>>(1) else {
+            continue;
+        };
+        let Ok(ts_opt) = row.get::<_, Option<i64>>(2) else {
+            continue;
+        };
+        let Ok(session_opt) = row.get::<_, Option<String>>(3) else {
+            continue;
+        };
+        let non_neg = |idx: usize| -> u64 {
+            row.get::<_, Option<f64>>(idx)
+                .ok()
+                .flatten()
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map(|n| n as u64)
+                .unwrap_or(0)
+        };
+        out.push(OpencodeUsageRow {
+            provider: provider_opt.unwrap_or_default(),
+            model: model_opt.unwrap_or_default(),
+            ts: ts_opt.unwrap_or(0),
+            session: session_opt.unwrap_or_default(),
+            input: non_neg(4),
+            output: non_neg(5),
+            reasoning: non_neg(6),
+            cache_read: non_neg(7),
+            cache_write: non_neg(8),
+        });
     }
     Some(out)
 }
@@ -388,5 +429,88 @@ mod tests {
         let out2 = super::super::collect_history(&ctx, &mut state);
         assert_eq!(out2.recent.len(), 1);
         assert_eq!(out2.recent[0].text, "valid prompt");
+    }
+
+    // Round 2 P1: locked opencode.db must not cache empty history, totals, or usage rows.
+    #[test]
+    fn opencode_locked_db_does_not_cache_empty_and_recovers_on_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_788_500_000_000_i64;
+        let ctx = CollectContext::for_home(dir.path().to_path_buf(), now);
+        let oc_dir = dir.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&oc_dir).unwrap();
+        let db_path = oc_dir.join("opencode.db");
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT);
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+             CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);",
+        )
+        .unwrap();
+        db.execute("INSERT INTO session VALUES ('ses_lock12345', '/tmp/proj')", []).unwrap();
+        db.execute(
+            "INSERT INTO message VALUES ('m1', 'ses_lock12345', ?1, '{\"role\":\"user\"}')",
+            [now - 30_000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO part VALUES ('p1', 'm1', 'ses_lock12345', ?1, '{\"type\":\"text\",\"text\":\"locked prompt\"}')",
+            [now - 30_000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO message VALUES ('a1', 'ses_lock12345', ?1, '{\"role\":\"assistant\",\"providerID\":\"kimi\",\"modelID\":\"k2\",\"tokens\":{\"input\":50,\"output\":25}}')",
+            [now - 20_000],
+        )
+        .unwrap();
+
+        db.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        let mut state = HistoryState::default();
+        let locked_out = super::super::collect_history(&ctx, &mut state);
+        assert!(locked_out.providers.opencode.present);
+        assert_eq!(locked_out.recent.len(), 0);
+        assert!(state.opencode.is_none(), "locked read must not cache empty rows");
+        assert!(state.opencode_totals.is_none(), "locked read must not poison totals cache");
+        assert!(read_usage_rows(&db_path).is_none(), "locked usage query must return None");
+
+        // Unlock without modifying DB file -> next tick must recover real rows & usage.
+        db.execute_batch("ROLLBACK;").unwrap();
+        let recovered = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(recovered.providers.opencode.prompts, Some(1));
+        assert_eq!(recovered.providers.opencode.sessions, Some(1));
+        assert_eq!(recovered.recent.len(), 1);
+        assert_eq!(recovered.recent[0].text, "locked prompt");
+        assert!(state.opencode.is_some());
+        assert!(state.opencode_totals.is_some());
+
+        let usage_rows = read_usage_rows(&db_path).expect("unlocked usage query must succeed");
+        assert_eq!(usage_rows.len(), 1);
+        assert_eq!(usage_rows[0].input, 50);
+        assert_eq!(usage_rows[0].output, 25);
+
+        // Commit a second prompt, then re-lock -> prior cached prompt preserved; recovers on unlock.
+        db.execute(
+            "INSERT INTO message VALUES ('m2', 'ses_lock12345', ?1, '{\"role\":\"user\"}')",
+            [now - 10_000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO part VALUES ('p2', 'm2', 'ses_lock12345', ?1, '{\"type\":\"text\",\"text\":\"second prompt\"}')",
+            [now - 10_000],
+        )
+        .unwrap();
+        db.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        let locked_warm = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(locked_warm.recent.len(), 1);
+        assert_eq!(locked_warm.recent[0].text, "locked prompt");
+
+        db.execute_batch("ROLLBACK;").unwrap();
+        drop(db);
+        let final_out = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(final_out.providers.opencode.prompts, Some(2));
+        assert_eq!(final_out.recent.len(), 2);
+        assert_eq!(final_out.recent[0].text, "second prompt");
     }
 }

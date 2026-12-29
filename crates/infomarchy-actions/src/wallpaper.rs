@@ -3,9 +3,8 @@
 //! crashing. The UI wraps [`Wallpaper`] in an
 //! `iced::widget::image::Handle::from_rgba`.
 
-use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -24,9 +23,6 @@ const MAX_SELECTOR_PATH_BYTES: usize = 4096;
 
 /// Maximum memory budget for decoding a single wallpaper image (512 MiB).
 const MAX_DECODE_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
-
-/// Maximum cached `(path, width, height)` RGBA frames kept in memory.
-const DEFAULT_CACHE_CAPACITY: usize = 8;
 
 /// Pre-scaled RGBA8 pixels.
 #[derive(Clone, PartialEq, Eq)]
@@ -79,90 +75,6 @@ pub fn load_cover(path: &Path, width: u32, height: u32) -> anyhow::Result<Wallpa
     let img = reader.decode()?;
     let scaled = img.resize_to_fill(w, h, FilterType::Triangle).to_rgba8();
     Ok(Wallpaper { width: scaled.width(), height: scaled.height(), rgba: scaled.into_raw() })
-}
-
-/// Like [`load_cover`], returning `None` cleanly for video paths or unreadable
-/// files instead of returning an error.
-pub fn load_cover_optional(path: &Path, width: u32, height: u32) -> Option<Wallpaper> {
-    if is_video_path(path) {
-        tracing::debug!("skipping video wallpaper: {}", path.display());
-        return None;
-    }
-    match load_cover(path, width, height) {
-        Ok(wp) => Some(wp),
-        Err(e) => {
-            tracing::warn!("failed to load static wallpaper {}: {e}", path.display());
-            None
-        }
-    }
-}
-
-/// Small bounded LRU cache of pre-scaled RGBA wallpapers keyed by
-/// `(path, width, height)`.
-#[derive(Debug)]
-pub struct WallpaperCache {
-    capacity: usize,
-    entries: VecDeque<((PathBuf, u32, u32), Wallpaper)>,
-}
-
-impl Default for WallpaperCache {
-    fn default() -> Self {
-        Self::with_capacity(DEFAULT_CACHE_CAPACITY)
-    }
-}
-
-impl WallpaperCache {
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self { capacity: capacity.max(1), entries: VecDeque::new() }
-    }
-
-    pub fn get(&mut self, path: &Path, width: u32, height: u32) -> Option<Wallpaper> {
-        let pos = self
-            .entries
-            .iter()
-            .position(|((p, w, h), _)| p == path && *w == width && *h == height)?;
-        let item = self.entries.remove(pos)?;
-        let wp = item.1.clone();
-        self.entries.push_front(item);
-        Some(wp)
-    }
-
-    pub fn insert(&mut self, path: PathBuf, width: u32, height: u32, wp: Wallpaper) {
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|((p, w, h), _)| p == &path && *w == width && *h == height)
-        {
-            self.entries.remove(pos);
-        }
-        while self.entries.len() >= self.capacity {
-            self.entries.pop_back();
-        }
-        self.entries.push_front(((path, width, height), wp));
-    }
-
-    /// Return a cached cover-cropped wallpaper or decode + cache it.
-    pub fn get_or_load(&mut self, path: &Path, width: u32, height: u32) -> Option<Wallpaper> {
-        let (w, h) = (width.max(1), height.max(1));
-        if let Some(cached) = self.get(path, w, h) {
-            return Some(cached);
-        }
-        let wp = load_cover_optional(path, w, h)?;
-        self.insert(path.to_path_buf(), w, h, wp.clone());
-        Some(wp)
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
 }
 
 /// Validate a wallpaper path returned by `omarchy-theme-bg-switcher`
@@ -296,31 +208,9 @@ mod tests {
             assert!(is_video_path(&p), "{name} should be video");
             assert!(!is_supported_static_image(&p));
             assert!(load_cover(&p, 100, 100).is_err());
-            assert!(load_cover_optional(&p, 100, 100).is_none());
         }
         assert!(!is_video_path(Path::new("/tmp/6-purpled-night.jpg")));
         assert!(is_supported_static_image(Path::new("/tmp/6-purpled-night.jpg")));
-    }
-
-    #[test]
-    fn wallpaper_cache_caches_and_evicts() {
-        let d = tempfile::tempdir().unwrap();
-        let p1 = d.path().join("a.png");
-        let p2 = d.path().join("b.png");
-        let p3 = d.path().join("c.png");
-        for (p, c) in [(&p1, 10u8), (&p2, 20u8), (&p3, 30u8)] {
-            image::RgbaImage::from_pixel(8, 8, image::Rgba([c, c, c, 255])).save(p).unwrap();
-        }
-        let mut cache = WallpaperCache::with_capacity(2);
-        assert!(cache.get_or_load(&p1, 4, 4).is_some());
-        assert!(cache.get_or_load(&p2, 4, 4).is_some());
-        assert_eq!(cache.len(), 2);
-        // Touch p1 so p2 becomes LRU
-        assert!(cache.get(&p1, 4, 4).is_some());
-        assert!(cache.get_or_load(&p3, 4, 4).is_some());
-        assert_eq!(cache.len(), 2);
-        assert!(cache.get(&p1, 4, 4).is_some());
-        assert!(cache.get(&p2, 4, 4).is_none());
     }
 
     #[test]

@@ -932,8 +932,10 @@ pub fn sync_board(path: &Path, cache: Option<BoardCache>, lead: &str) -> BoardCa
     let mut off = 0usize;
     while off < len {
         match f.read(&mut buf[off..]) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return c,
         }
     }
     let Some(end) = buf[..off].iter().rposition(|&b| b == b'\n') else {
@@ -1176,7 +1178,10 @@ fn transcript_summary(
     {
         return Some((hit.s.clone(), mtime));
     }
-    let lines = read_tail_lines(&path, TRANSCRIPT_TAIL)?;
+    let Some(lines) = read_tail_lines(&path, TRANSCRIPT_TAIL) else {
+        // Do NOT cache failed reads; preserve prior transcript summary (old key) so next tick retries.
+        return cache.transcripts.get(&path_key).map(|hit| (hit.s.clone(), mtime));
+    };
     let s = summarize_lines(&lines);
     cache
         .transcripts
