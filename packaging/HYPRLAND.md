@@ -20,8 +20,13 @@ o.bind("SUPER + SHIFT + I", "Infomarchy: privacy", "infomarchy msg privacy toggl
    nobody; the Rust daemon file-watches `~/.local/state/omarchy/current/` instead.
 3. `cp packaging/infomarchy.service ~/.config/systemd/user/ && systemctl --user enable --now infomarchy`.
 4. Swap the binds above; `hyprctl reload`.
+5. Update `~/.local/bin/game-mode-watch` (lines 36–45) so Steam game-mode still pauses/restores the
+   Rust desk after disabling the QML plugin:
+   - `was=$(omarchy-shell infomarchy getDashboardVisible 2>/dev/null)` → `was=$(infomarchy msg dashboard get 2>/dev/null)`
+   - `omarchy-shell -q infomarchy setDashboardVisible false` → `infomarchy msg dashboard set off >/dev/null 2>&1`
+   - `omarchy-shell -q infomarchy setDashboardVisible true` → `infomarchy msg dashboard set on >/dev/null 2>&1`
 
-Rollback: `systemctl --user disable --now infomarchy`, re-enable the plugins in `shell.json`, restore binds.
+Rollback: `systemctl --user disable --now infomarchy`, re-enable the plugins in `shell.json`, restore binds and `game-mode-watch`.
 
 ## Development next to the live QML desk
 

@@ -3,7 +3,6 @@
 //! * Busy dot: linear 1.0 → 0.2 → 1.0, 700 ms each way (UI_SPEC §5.1).
 //! * Card glow / NEXT ACTIONS chip: `InOutSine`, 1200 ms each way (UI_SPEC §3).
 
-use std::f32::consts::PI;
 use std::time::Instant;
 
 use iced::widget::{container, space};
@@ -11,6 +10,7 @@ use iced::{Border, Element};
 use infomarchy_core::theme::Rgba;
 
 use crate::common::color;
+use crate::widgets::meter::ease_in_out_sine;
 
 /// Linear triangle-wave opacity between `min_alpha` and `max_alpha` with
 /// `half_period_ms` per direction (e.g. 700 ms for busy dots).
@@ -44,7 +44,7 @@ pub fn breathe_alpha_at(elapsed_ms: f32, half_period_ms: f32, min_alpha: f32, ma
     let period = half_period_ms * 2.0;
     let phase = (elapsed_ms.rem_euclid(period)) / half_period_ms; // 0..2
     let u = if phase <= 1.0 { phase } else { 2.0 - phase }; // 0..1..0
-    let eased = 0.5 - 0.5 * (PI * u).cos();
+    let eased = ease_in_out_sine(u);
     min_alpha + (max_alpha - min_alpha) * eased.clamp(0.0, 1.0)
 }
 

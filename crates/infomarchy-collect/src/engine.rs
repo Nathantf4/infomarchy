@@ -39,19 +39,16 @@ impl Engine {
     /// Collect one snapshot for the real user environment (`instance = "rs"`,
     /// persisting `prev-rs.json`, never overwriting QML's `prev-bg.json`).
     pub async fn tick_user(&mut self, settings: Arc<DashboardSettings>) -> Snapshot {
-        let procs = tokio::task::spawn_blocking(ProcTable::scan)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        let hypr_lua = match self.hypr_lua {
-            Some(v) => v,
-            None => {
-                let detected = detect_hypr_lua().await;
-                self.hypr_lua = Some(detected);
-                detected
+        let procs_fut = tokio::task::spawn_blocking(ProcTable::scan);
+        let hypr_cached = self.hypr_lua;
+        let (procs_res, hypr_lua) = tokio::join!(procs_fut, async {
+            match hypr_cached {
+                Some(v) => v,
+                None => detect_hypr_lua().await,
             }
-        };
+        });
+        self.hypr_lua = Some(hypr_lua);
+        let procs = procs_res.ok().and_then(Result::ok).unwrap_or_default();
         let mut ctx = CollectContext::for_user(infomarchy_core::now_ms(), settings, Arc::new(procs));
         ctx.hypr_lua = hypr_lua;
         self.tick(&ctx).await
@@ -59,20 +56,59 @@ impl Engine {
 
     /// Collect one snapshot with an explicit context. Never fails: every
     /// section degrades to its default.
+    ///
+    /// Overlaps independent slow stages (machine/`nvidia-smi pmon`,
+    /// sessions + git repo checks, blocking swarms, blocking history → usage,
+    /// Ollama, GitHub, Gitea) in one concurrent fan-out so wall time is
+    /// bounded by the single slowest stage.
     pub async fn tick(&mut self, ctx: &CollectContext) -> Snapshot {
         self.ensure_prev_loaded(ctx);
 
         let days = data::heatmap::day_starts(ctx.now, 7);
-        let (machine, mut sessions, ollama, github, gitea) = tokio::join!(
+
+        // Extract independent state slices so machine, sessions+repo, swarms,
+        // and history->usage all overlap cleanly in parallel.
+        let mut ci_by_repo = std::mem::take(&mut self.machine.prev.ci_by_repo);
+        let mut hist_state = std::mem::take(&mut self.history);
+
+        let swarms_ctx = ctx.clone();
+        let swarms_fut = tokio::task::spawn_blocking(move || data::swarm_board::collect_swarms(&swarms_ctx));
+
+        let hist_ctx = ctx.clone();
+        let hist_usage_fut = async {
+            let h_ctx = hist_ctx.clone();
+            let (mut history, next_state) = tokio::task::spawn_blocking(move || {
+                let h = data::history::collect_history(&h_ctx, &mut hist_state);
+                (h, hist_state)
+            })
+            .await
+            .unwrap_or_else(|_| (data::history::HistoryOutput::default(), data::history::HistoryState::default()));
+            let usage = data::usage::collect_usage(&hist_ctx, &history).await;
+            if history.heatmap.cells.len() != infomarchy_core::heatmap::HEATMAP_CELLS {
+                history.heatmap.cells.resize(infomarchy_core::heatmap::HEATMAP_CELLS, Default::default());
+            }
+            (history, next_state, usage)
+        };
+
+        let sessions_repo_fut = async {
+            let mut sessions = sessions::collect_sessions(ctx, &mut self.sessions).await;
+            data::repo_health::attach_repo_state_with_cache(ctx, &mut sessions, &mut ci_by_repo).await;
+            sessions
+        };
+
+        let (machine, mut sessions, swarms_res, (mut history, next_hist_state, usage), ollama, github, gitea) = tokio::join!(
             data::machine::collect_machine(ctx, &mut self.machine),
-            sessions::collect_sessions(ctx, &mut self.sessions),
+            sessions_repo_fut,
+            swarms_fut,
+            hist_usage_fut,
             data::local_ai::collect_ollama(ctx),
             data::github::collect_github(ctx, &days),
             data::gitea::collect_gitea(ctx, &days),
         );
 
-        let swarms = data::swarm_board::collect_swarms(ctx);
-        let mut history = data::history::collect_history(ctx, &mut self.history);
+        self.machine.prev.ci_by_repo = ci_by_repo;
+        self.history = next_hist_state;
+        let swarms = swarms_res.unwrap_or_default();
         history.providers.ollama = ollama.clone();
 
         sessions::infer_session_ids_from_recent(&mut sessions, &history.recent);
@@ -95,7 +131,6 @@ impl Engine {
         )
         .await;
 
-        data::repo_health::attach_repo_state_with_cache(ctx, &mut sessions, &mut self.machine.prev.ci_by_repo).await;
         apply_post_repo_attention(&mut sessions);
 
         let (events, tracked) = data::notifications::derive_events(&self.tracked, &sessions);
@@ -110,7 +145,6 @@ impl Engine {
         let recent_truncated = history.recent.len() > keep_recent;
         let recent = history.recent.iter().take(keep_recent).cloned().collect();
 
-        let usage = data::usage::collect_usage(ctx, &history).await;
         let upstairs = data::upstairs::read_upstairs(ctx);
 
         self.persist_prev(ctx, &sessions);
@@ -291,24 +325,35 @@ pub fn parse_hypr_lua_version(json_text: &str) -> bool {
     major > 0 || minor >= 56
 }
 
-/// Effective last-activity timestamp of a session (`sessionActivityAt` in InfoView.qml):
-/// prefers `activity_at` / `topic_at` / `started_at` so headless lanes stay visible.
+/// Effective last-activity timestamp of a session (`sessionActivityAt` in InfoView.qml:540):
+/// `Math.max(activityAt || 0, topicAt || idleSince || startedAt || 0)`.
 pub fn session_activity_at(s: &AiSession) -> i64 {
-    s.activity_at.max(s.topic_at).max(s.started_at)
+    let fallback = if s.topic_at > 0 {
+        s.topic_at
+    } else if s.idle_since > 0 {
+        s.idle_since
+    } else {
+        s.started_at
+    };
+    s.activity_at.max(fallback)
 }
 
 /// Quiet predicate matching `InfoView.qml` `sessionIsQuiet`: never hides busy
-/// sessions or sessions waiting/blocked on the user.
+/// sessions or sessions waiting/blocked on the user. Honors `idleSince`, treats
+/// `quiet_minutes == 0` or missing timestamps as quiet, and uses `>=` window.
 pub fn session_is_quiet(s: &AiSession, quiet_minutes: u32, now: i64) -> bool {
-    if quiet_minutes == 0 || s.busy {
+    if s.busy {
         return false;
     }
     let att = s.attention.to_ascii_lowercase();
     if att == "waiting" || att == "blocked" {
         return false;
     }
+    if quiet_minutes == 0 {
+        return true;
+    }
     let last = session_activity_at(s);
-    last > 0 && now.saturating_sub(last) > i64::from(quiet_minutes) * 60_000
+    last <= 0 || now.saturating_sub(last) >= i64::from(quiet_minutes) * 60_000
 }
 
 /// Build Nathan's `sessionsSnapshot()` IPC payload (`Infomarchy.qml` line 219):
@@ -440,5 +485,22 @@ mod tests {
         assert_eq!(vis.len(), 2);
         assert_eq!(vis[0]["pid"], 10);
         assert_eq!(vis[1]["pid"], 12);
+
+        // P2: idleSince fallback when topic_at and activity_at are 0 (InfoView.qml:540)
+        let recent_idle_since = AiSession {
+            provider: "claude".into(),
+            pid: 13,
+            started_at: now - 5 * 3_600_000,
+            idle_since: now - 15 * 60_000, // 15m ago -> NOT quiet for 60m window
+            ..Default::default()
+        };
+        assert_eq!(session_activity_at(&recent_idle_since), now - 15 * 60_000);
+        assert!(!session_is_quiet(&recent_idle_since, 60, now));
+        assert!(session_is_quiet(&recent_idle_since, 15, now));
+        assert!(session_is_quiet(&recent_idle_since, 0, now));
+
+        // Missing timestamps read as long-idle (quiet)
+        let no_ts = AiSession { provider: "codex".into(), pid: 14, ..Default::default() };
+        assert!(session_is_quiet(&no_ts, 60, now));
     }
 }

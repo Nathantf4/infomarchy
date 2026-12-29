@@ -1,6 +1,10 @@
 //! Credential redaction and UI string hygiene — a verbatim port of
 //! `redactCredentials` / `safePrompt` / `uiString` in collector.ts.
 //! Best-effort by design (the README says "redacted", not "guaranteed").
+//!
+//! Uses ASCII word boundaries `(?-u:\b)` throughout to match JavaScript's
+//! RegExp `\b` (which treats non-ASCII letters as non-word characters so
+//! secrets adjacent to CJK/accented text are still redacted).
 
 use std::sync::LazyLock;
 
@@ -18,37 +22,46 @@ fn rule(pattern: &str, rep: &'static str) -> Rule {
 static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     vec![
         // PEM private keys (to END marker or end of text).
-        rule(r"-----BEGIN[^-]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END[^-]{0,40}PRIVATE KEY-----|$)", "[redacted private key]"),
+        rule(
+            r"-----BEGIN[^-]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END[^-]{0,40}PRIVATE KEY-----|$)",
+            "[redacted private key]",
+        ),
         // JWTs.
-        rule(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b", "eyJ[redacted]"),
+        rule(
+            r"(?-u:\b)eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?-u:\b)",
+            "eyJ[redacted]",
+        ),
         // Authenticated URLs scheme://user:pass@
-        rule(r#"(?i)(\b[a-z][a-z0-9+.-]*://[^\s/:@"']+:)[^\s/@"']+@"#, "${1}[redacted]@"),
+        rule(r#"(?i)((?-u:\b)[a-z][a-z0-9+.-]*://[^\s/:@"']+:)[^\s/@"']+@"#, "${1}[redacted]@"),
         // AWS access keys.
-        rule(r"\b(AKIA|ASIA)[A-Z0-9]{16}\b", "${1}[redacted]"),
+        rule(r"(?-u:\b)(AKIA|ASIA)[A-Z0-9]{16}(?-u:\b)", "${1}[redacted]"),
         // Google API keys.
-        rule(r"\b(AIza)[A-Za-z0-9_-]{20,}\b", "${1}[redacted]"),
+        rule(r"(?-u:\b)(AIza)[A-Za-z0-9_-]{20,}(?-u:\b)", "${1}[redacted]"),
         // Slack tokens.
-        rule(r"\b(xox[abprs]-)[A-Za-z0-9-]{10,}\b", "${1}[redacted]"),
+        rule(r"(?-u:\b)(xox[abprs]-)[A-Za-z0-9-]{10,}(?-u:\b)", "${1}[redacted]"),
         // ENV_STYLE_SECRET=value
         rule(
-            r#"\b([A-Z][A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|ACCESS_KEY|AUTH)[A-Z0-9_]*)(\s*=\s*)(?:"[^"]{4,}"|'[^']{4,}'|[^\s"']{4,})"#,
+            r#"(?-u:\b)([A-Z][A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|ACCESS_KEY|AUTH)[A-Z0-9_]*)(\s*=\s*)(?:"[^"]{4,}"|'[^']{4,}'|[^\s"']{4,})"#,
             "${1}${2}[redacted]",
         ),
         // Common token prefixes (keep the prefix).
         rule(
-            r"(?i)\b(sk-(?:proj-|ant-)?|sk[_-](?:live|test)_|gh[opusr]_|github_pat_|xai-|glpat-|hf_|npm_|ntn_|crsr_)[A-Za-z0-9_-]{12,}\b",
+            r"(?i)(?-u:\b)(sk-(?:proj-|ant-)?|sk[_-](?:live|test)_|gh[opusr]_|github_pat_|xai-|glpat-|hf_|npm_|ntn_|crsr_)[A-Za-z0-9_-]{12,}(?-u:\b)",
             "${1}[redacted]",
         ),
         // Authorization headers.
-        rule(r#"(?i)\b(authorization\s*:\s*(?:bearer|basic)\s+)[^\s"']+"#, "${1}[redacted]"),
+        rule(
+            r#"(?i)(?-u:\b)(authorization\s*:\s*(?:bearer|basic)\s+)[^\s"']+"#,
+            "${1}[redacted]",
+        ),
         // Credential CLI flags.
         rule(
-            r#"(?i)(--(?:api[-_]?key|access[-_]?token|auth[-_]?token|token|password|passwd|secret))\b(\s+|=)(?:"[^"]*"|'[^']*'|[^\s"']+)"#,
+            r#"(?i)(--(?:api[-_]?key|access[-_]?token|auth[-_]?token|token|password|passwd|secret))(?-u:\b)(\s+|=)(?:"[^"]*"|'[^']*'|[^\s"']+)"#,
             "${1}${2}[redacted]",
         ),
         // Labeled credentials ("password: hunter2").
         rule(
-            r#"(?i)\b(api[_ -]?key|access[_ -]?token|auth[_ -]?token|token|password|passwd|secret)\b(\s*(?:is|=|:)\s*)(?:"[^"]+"|'[^']+'|[^\s"']+)"#,
+            r#"(?i)(?-u:\b)(api[_ -]?key|access[_ -]?token|auth[_ -]?token|token|password|passwd|secret)(?-u:\b)(\s*(?:is|=|:)\s*)(?:"[^"]+"|'[^']+'|[^\s"']+)"#,
             "${1}${2}[redacted]",
         ),
     ]
@@ -84,7 +97,8 @@ pub fn truncate_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-/// `/home/<user>/...` → `~/...` (also used by privacy mode).
+/// `/home/<user>/...` → `~/...` (strict prefix match only; never rewrites
+/// `$HOME` inside another path such as `/mnt/hdd/home/nathan/proj`).
 pub fn home_relative(path: &str, home: &str) -> String {
     let home = home.trim_end_matches('/');
     if home.is_empty() {
@@ -95,7 +109,7 @@ pub fn home_relative(path: &str, home: &str) -> String {
     } else if let Some(rest) = path.strip_prefix(home).filter(|r| r.starts_with('/')) {
         format!("~{rest}")
     } else {
-        path.replace(&format!("{home}/"), "~/")
+        path.to_owned()
     }
 }
 
@@ -126,11 +140,40 @@ mod tests {
     }
 
     #[test]
+    fn redacts_secrets_adjacent_to_non_ascii_letters() {
+        // JS \b is ASCII-only; Rust regex must use (?-u:\b) so CJK/accented neighbors don't suppress redaction.
+        assert_eq!(
+            redact_credentials("密钥sk-ant-abcdefghijklmnop123"),
+            "密钥sk-ant-[redacted]"
+        );
+        assert_eq!(
+            redact_credentials("éghp_ABCDEFGHIJKLMNOP1234"),
+            "éghp_[redacted]"
+        );
+        assert_eq!(
+            redact_credentials("ghp_ABCDEFGHIJKLMNOP1234を使う"),
+            "ghp_[redacted]を使う"
+        );
+        assert_eq!(
+            redact_credentials("パスワードtoken: hunter2"),
+            "パスワードtoken: [redacted]"
+        );
+        assert_eq!(
+            redact_credentials("秘密AKIAIOSFODNN7EXAMPLE秘密"),
+            "秘密AKIA[redacted]秘密"
+        );
+    }
+
+    #[test]
     fn hygiene_helpers() {
         assert_eq!(ui_string("a\u{0}b\u{7f}c", 512), "a b c");
         assert_eq!(home_relative("/home/n/x", "/home/n"), "~/x");
         assert_eq!(home_relative("/home/n", "/home/n/"), "~");
         assert_eq!(home_relative("/home/nn/x", "/home/n"), "/home/nn/x");
+        assert_eq!(
+            home_relative("/mnt/hdd/home/nathan/proj", "/home/nathan"),
+            "/mnt/hdd/home/nathan/proj"
+        );
         assert_eq!(privacy_prompt("one two three four five"), "one two three four ···");
         assert_eq!(safe_prompt(&"x".repeat(300)).len(), 140);
     }

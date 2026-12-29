@@ -16,10 +16,10 @@ use crate::context::CollectContext;
 use crate::data::heatmap;
 
 use super::{
-    bump_and_count, clean_session_id, file_mtime_ms, is_real_dir, is_real_file, json_f64, ls_names,
+    bump_and_count, clean_session_id, file_mtime_ms, file_sig, is_real_dir, json_f64, ls_names,
     parse_iso_ms, parse_json_bounded_depth, read_history_tail, read_regular_file_head,
-    read_regular_file_limited, use_process_env, HistoryOutput, HistoryState, MAX_COLLECTION_ITEMS,
-    MAX_FILE_BYTES,
+    read_regular_file_limited, use_process_env, CachedCursorFile, CachedKimiFile, CachedPiFile,
+    FileSig, HistoryOutput, HistoryState, MAX_COLLECTION_ITEMS, MAX_FILE_BYTES,
 };
 
 static PI_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -79,8 +79,75 @@ pub fn pi_session_id_from_name(file_name: &str) -> String {
         .unwrap_or_default()
 }
 
+fn parse_pi_file(full: &Path, name: &str, sig: FileSig) -> Option<CachedPiFile> {
+    let mut cwd = String::new();
+    let mut session = pi_session_id_from_name(name);
+    if let Some(head) = read_regular_file_head(full, 4096) {
+        let first_line = head.split('\n').next().unwrap_or("");
+        if let Some(header) = parse_json_bounded_depth(first_line, 2048, 8)
+            && header.get("type").and_then(|v| v.as_str()) == Some("session")
+        {
+            if let Some(c) = header.get("cwd").and_then(|v| v.as_str()) {
+                cwd = c.to_owned();
+            }
+            if let Some(id_raw) = header.get("id").and_then(|v| v.as_str()) {
+                let id = clean_session_id(id_raw);
+                if !id.is_empty() {
+                    session = id;
+                }
+            }
+        }
+    }
+
+    let text = read_history_tail(full, MAX_FILE_BYTES)?;
+    let mut rows = Vec::new();
+    for line in text.split('\n').filter(|l| !l.is_empty()) {
+        let Some(entry) = parse_json_bounded_depth(line, 4096, 12) else {
+            continue;
+        };
+        if entry.get("type").and_then(|v| v.as_str()) != Some("message") {
+            continue;
+        }
+        let message = entry
+            .get("message")
+            .filter(|v| v.is_object())
+            .unwrap_or(&entry);
+        if message.get("role").and_then(|v| v.as_str()) != Some("user") {
+            continue;
+        }
+        let raw = pi_user_text(message);
+        if raw.is_empty() {
+            continue;
+        }
+        let ts = json_f64(message.get("timestamp"))
+            .filter(|&n| n > 0.0)
+            .map(|n| n as i64)
+            .or_else(|| {
+                entry
+                    .get("timestamp")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_iso_ms)
+            });
+        if let Some(ts) = ts {
+            rows.push((ts, safe_prompt(&raw)));
+        }
+    }
+    Some(CachedPiFile { sig, cwd, session, rows })
+}
+
 pub fn read_pi_from(root: &Path, ctx: &CollectContext, out: &mut HistoryOutput) {
+    let mut temp_state = HistoryState::default();
+    read_pi_cached(root, ctx, &mut temp_state, out);
+}
+
+fn read_pi_cached(
+    root: &Path,
+    ctx: &CollectContext,
+    state: &mut HistoryState,
+    out: &mut HistoryOutput,
+) {
     if !root.exists() {
+        state.pi_files.clear();
         out.providers.pi = ProviderHistory { present: false, ..Default::default() };
         return;
     }
@@ -88,6 +155,7 @@ pub fn read_pi_from(root: &Path, ctx: &CollectContext, out: &mut HistoryOutput) 
     let mut prompts = 0_u64;
     let mut session_ids = HashSet::new();
     let mut files_seen = 0_usize;
+    let mut live_files = HashSet::new();
 
     for group in ls_names(root).into_iter().take(MAX_COLLECTION_ITEMS) {
         let group_path = root.join(&group);
@@ -106,64 +174,30 @@ pub fn read_pi_from(root: &Path, ctx: &CollectContext, out: &mut HistoryOutput) 
                 break;
             }
             let full = group_path.join(&name);
-            if !is_real_file(&full) {
-                continue;
-            }
-            files_seen += 1;
-
-            let mut cwd = String::new();
-            let mut session = pi_session_id_from_name(&name);
-            if let Some(head) = read_regular_file_head(&full, 4096) {
-                let first_line = head.split('\n').next().unwrap_or("");
-                if let Some(header) = parse_json_bounded_depth(first_line, 2048, 8)
-                    && header.get("type").and_then(|v| v.as_str()) == Some("session")
-                {
-                    if let Some(c) = header.get("cwd").and_then(|v| v.as_str()) {
-                        cwd = c.to_owned();
-                    }
-                    if let Some(id_raw) = header.get("id").and_then(|v| v.as_str()) {
-                        let id = clean_session_id(id_raw);
-                        if !id.is_empty() {
-                            session = id;
-                        }
-                    }
-                }
-            }
-
-            let Some(text) = read_history_tail(&full, MAX_FILE_BYTES) else {
+            let Some(sig) = file_sig(&full) else {
                 continue;
             };
-            let project = ctx.tilde(&cwd);
-            for line in text.split('\n').filter(|l| !l.is_empty()) {
-                let Some(entry) = parse_json_bounded_depth(line, 4096, 12) else {
-                    continue;
-                };
-                if entry.get("type").and_then(|v| v.as_str()) != Some("message") {
-                    continue;
+            files_seen += 1;
+            live_files.insert(full.clone());
+
+            let parsed = if let Some(hit) = state.pi_files.get(&full)
+                && hit.sig == sig
+            {
+                Some(hit.clone())
+            } else {
+                let res = parse_pi_file(&full, &name, sig);
+                if let Some(ref c) = res {
+                    state.pi_files.insert(full, c.clone());
                 }
-                let message = entry
-                    .get("message")
-                    .filter(|v| v.is_object())
-                    .unwrap_or(&entry);
-                if message.get("role").and_then(|v| v.as_str()) != Some("user") {
-                    continue;
-                }
-                let raw = pi_user_text(message);
-                if raw.is_empty() {
-                    continue;
-                }
-                let ts = json_f64(message.get("timestamp"))
-                    .filter(|&n| n > 0.0)
-                    .map(|n| n as i64)
-                    .or_else(|| {
-                        entry
-                            .get("timestamp")
-                            .and_then(|v| v.as_str())
-                            .and_then(parse_iso_ms)
-                    });
-                let Some(ts) = ts else {
-                    continue;
-                };
+                res
+            };
+
+            let Some(cached) = parsed else {
+                continue;
+            };
+            let project = ctx.tilde(&cached.cwd);
+            let session = cached.session;
+            for (ts, text) in cached.rows {
                 prompts += 1;
                 if !session.is_empty() {
                     session_ids.insert(session.clone());
@@ -174,7 +208,7 @@ pub fn read_pi_from(root: &Path, ctx: &CollectContext, out: &mut HistoryOutput) 
                         provider: "pi".into(),
                         ts,
                         project: project.clone(),
-                        text: safe_prompt(&raw),
+                        text,
                         session: session.clone(),
                         activity_cell: -1,
                         live: false,
@@ -188,6 +222,7 @@ pub fn read_pi_from(root: &Path, ctx: &CollectContext, out: &mut HistoryOutput) 
             break;
         }
     }
+    state.pi_files.retain(|k, _| live_files.contains(k));
 
     out.providers.pi = ProviderHistory {
         present: true,
@@ -201,8 +236,55 @@ pub fn read_pi_from(root: &Path, ctx: &CollectContext, out: &mut HistoryOutput) 
 // Kimi Code
 // ---------------------------------------------------------------------------
 
+fn parse_kimi_wire(wire: &Path) -> Vec<(i64, Option<String>)> {
+    let txt = read_history_tail(wire, MAX_FILE_BYTES).unwrap_or_default();
+    let mut rows = Vec::new();
+    for line in txt.split('\n').filter(|l| !l.is_empty()) {
+        if !line.contains("\"context.append_message\"") || !line.contains("\"role\":\"user\"") {
+            continue;
+        }
+        let Some(e) = parse_json_bounded_depth(line, 8192, 12) else {
+            continue;
+        };
+        let Some(ts_f) = json_f64(e.get("time")).filter(|&n| n > 0.0) else {
+            continue;
+        };
+        let ts = ts_f as i64;
+        let raw_text = e
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|p| p.get("type").and_then(|v| v.as_str()) == Some("text"))
+                    .and_then(|p| p.get("text").and_then(|v| v.as_str()))
+            })
+            .unwrap_or("");
+        let cleaned = ui_string(raw_text, 4096);
+        let trimmed = cleaned.trim();
+        let kept = if trimmed.is_empty() || trimmed.starts_with('<') || trimmed.starts_with('/') {
+            None
+        } else {
+            Some(safe_prompt(trimmed))
+        };
+        rows.push((ts, kept));
+    }
+    rows
+}
+
 pub fn read_kimi_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput) {
+    let mut temp_state = HistoryState::default();
+    read_kimi_cached(base, ctx, &mut temp_state, out);
+}
+
+fn read_kimi_cached(
+    base: &Path,
+    ctx: &CollectContext,
+    state: &mut HistoryState,
+    out: &mut HistoryOutput,
+) {
     if !base.exists() {
+        state.kimi_files.clear();
         out.providers.kimi = ProviderHistory { present: false, ..Default::default() };
         return;
     }
@@ -226,6 +308,7 @@ pub fn read_kimi_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput
     }
 
     let mut prompts = 0_u64;
+    let mut live_files = HashSet::new();
     let sessions_root = base.join("sessions");
     'outer: for wd in ls_names(&sessions_root).into_iter().take(MAX_COLLECTION_ITEMS) {
         let wd_full = sessions_root.join(&wd);
@@ -234,61 +317,49 @@ pub fn read_kimi_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput
         }
         for sid in ls_names(&wd_full).into_iter().take(MAX_COLLECTION_ITEMS) {
             let wire = wd_full.join(&sid).join("agents/main/wire.jsonl");
-            if !is_real_file(&wire) {
+            let Some(sig) = file_sig(&wire) else {
                 continue;
-            }
+            };
+            live_files.insert(wire.clone());
             let session = clean_session_id(&sid);
-            let txt = read_history_tail(&wire, MAX_FILE_BYTES).unwrap_or_default();
-            for line in txt.split('\n').filter(|l| !l.is_empty()) {
-                if !line.contains("\"context.append_message\"") || !line.contains("\"role\":\"user\"")
-                {
-                    continue;
-                }
-                let Some(e) = parse_json_bounded_depth(line, 8192, 12) else {
-                    continue;
-                };
-                let Some(ts_f) = json_f64(e.get("time")).filter(|&n| n > 0.0) else {
-                    continue;
-                };
-                let ts = ts_f as i64;
+            let rows = if let Some(hit) = state.kimi_files.get(&wire)
+                && hit.sig == sig
+            {
+                hit.rows.clone()
+            } else {
+                let parsed = parse_kimi_wire(&wire);
+                state
+                    .kimi_files
+                    .insert(wire, CachedKimiFile { sig, rows: parsed.clone() });
+                parsed
+            };
+            for (ts, maybe_text) in rows {
                 prompts += 1;
                 bump_and_count(out, ctx.now, "kimi", ts);
                 if !heatmap::plausible_timestamp(ts, ctx.now) {
                     continue;
                 }
-                let raw_text = e
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(|c| c.as_array())
-                    .and_then(|arr| {
-                        arr.iter()
-                            .find(|p| p.get("type").and_then(|v| v.as_str()) == Some("text"))
-                            .and_then(|p| p.get("text").and_then(|v| v.as_str()))
-                    })
-                    .unwrap_or("");
-                let cleaned = ui_string(raw_text, 4096);
-                let trimmed = cleaned.trim();
-                if trimmed.is_empty() || trimmed.starts_with('<') || trimmed.starts_with('/') {
-                    continue;
+                if let Some(text) = maybe_text {
+                    let project = work_dir_by_session.get(&session).cloned().unwrap_or_default();
+                    out.recent.push(RecentTask {
+                        provider: "kimi".into(),
+                        ts,
+                        project,
+                        text,
+                        session: session.clone(),
+                        activity_cell: -1,
+                        live: false,
+                        window: None,
+                        pid: None,
+                    });
                 }
-                let project = work_dir_by_session.get(&session).cloned().unwrap_or_default();
-                out.recent.push(RecentTask {
-                    provider: "kimi".into(),
-                    ts,
-                    project,
-                    text: safe_prompt(trimmed),
-                    session: session.clone(),
-                    activity_cell: -1,
-                    live: false,
-                    window: None,
-                    pid: None,
-                });
             }
             if prompts >= MAX_COLLECTION_ITEMS as u64 {
                 break 'outer;
             }
         }
     }
+    state.kimi_files.retain(|k, _| live_files.contains(k));
 
     out.providers.kimi = ProviderHistory {
         present: true,
@@ -486,15 +557,56 @@ pub fn cursor_current_chat(base: &Path, cwd: &str) -> (String, PathBuf) {
     cursor_current_chat_with(base, cwd, ls_names, file_mtime_ms)
 }
 
+fn parse_cursor_file(path: &Path, now: i64) -> Option<Vec<(i64, String)>> {
+    let text = read_history_tail(path, MAX_FILE_BYTES)?;
+    let mtime = file_mtime_ms(path);
+    let mut rows = Vec::new();
+    for line in text.split('\n').filter(|l| !l.is_empty()) {
+        let Some(entry) = parse_json_bounded_depth(line, 8192, 12) else {
+            continue;
+        };
+        if entry.get("role").and_then(|v| v.as_str()) != Some("user") {
+            continue;
+        }
+        let Some(msg) = entry.get("message") else {
+            continue;
+        };
+        let raw = cursor_user_text(msg);
+        if raw.is_empty() {
+            continue;
+        }
+        let content_json = msg
+            .get("content")
+            .map(|c| c.to_string())
+            .unwrap_or_default();
+        let parsed_ts = cursor_timestamp(&content_json, now);
+        let ts = if parsed_ts > 0 { parsed_ts } else { mtime };
+        rows.push((ts, safe_prompt(&raw)));
+    }
+    Some(rows)
+}
+
 pub fn read_cursor_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput) {
+    let mut temp_state = HistoryState::default();
+    read_cursor_cached(base, ctx, &mut temp_state, out);
+}
+
+fn read_cursor_cached(
+    base: &Path,
+    ctx: &CollectContext,
+    state: &mut HistoryState,
+    out: &mut HistoryOutput,
+) {
     let root = base.join("projects");
     if !root.exists() {
+        state.cursor_files.clear();
         out.providers.cursor = ProviderHistory { present: false, ..Default::default() };
         return;
     }
 
     let mut chats = 0_u64;
     let mut prompts = 0_u64;
+    let mut live_files = HashSet::new();
 
     for dir in ls_names(&root).into_iter().take(MAX_COLLECTION_ITEMS) {
         let transcripts = root.join(&dir).join("agent-transcripts");
@@ -510,32 +622,29 @@ pub fn read_cursor_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutp
                 continue;
             }
             let path = transcripts.join(&chat).join(format!("{chat}.jsonl"));
-            let Some(text) = read_history_tail(&path, MAX_FILE_BYTES) else {
+            let Some(sig) = file_sig(&path) else {
+                continue;
+            };
+            live_files.insert(path.clone());
+
+            let rows = if let Some(hit) = state.cursor_files.get(&path)
+                && hit.sig == sig
+            {
+                Some(hit.rows.clone())
+            } else {
+                let res = parse_cursor_file(&path, ctx.now);
+                if let Some(ref r) = res {
+                    state
+                        .cursor_files
+                        .insert(path, CachedCursorFile { sig, rows: r.clone() });
+                }
+                res
+            };
+            let Some(rows) = rows else {
                 continue;
             };
             chats += 1;
-            let mtime = file_mtime_ms(&path);
-
-            for line in text.split('\n').filter(|l| !l.is_empty()) {
-                let Some(entry) = parse_json_bounded_depth(line, 8192, 12) else {
-                    continue;
-                };
-                if entry.get("role").and_then(|v| v.as_str()) != Some("user") {
-                    continue;
-                }
-                let Some(msg) = entry.get("message") else {
-                    continue;
-                };
-                let raw = cursor_user_text(msg);
-                if raw.is_empty() {
-                    continue;
-                }
-                let content_json = msg
-                    .get("content")
-                    .map(|c| c.to_string())
-                    .unwrap_or_default();
-                let parsed_ts = cursor_timestamp(&content_json, ctx.now);
-                let ts = if parsed_ts > 0 { parsed_ts } else { mtime };
+            for (ts, text) in rows {
                 if !heatmap::plausible_timestamp(ts, ctx.now) {
                     continue;
                 }
@@ -545,7 +654,7 @@ pub fn read_cursor_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutp
                     provider: "cursor".into(),
                     ts,
                     project: project.clone(),
-                    text: safe_prompt(&raw),
+                    text,
                     session: session.clone(),
                     activity_cell: -1,
                     live: false,
@@ -555,6 +664,7 @@ pub fn read_cursor_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutp
             }
         }
     }
+    state.cursor_files.retain(|k, _| live_files.contains(k));
 
     out.providers.cursor = ProviderHistory {
         present: true,
@@ -564,11 +674,11 @@ pub fn read_cursor_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutp
     };
 }
 
-/// Read Pi, Kimi, and Cursor history for this tick.
-pub fn read(ctx: &CollectContext, _state: &mut HistoryState, out: &mut HistoryOutput) {
-    read_pi_from(&ctx.home.join(".pi/agent/sessions"), ctx, out);
-    read_kimi_from(&ctx.home.join(".kimi-code"), ctx, out);
-    read_cursor_from(&cursor_base_dir(ctx), ctx, out);
+/// Read Pi, Kimi, and Cursor history for this tick (cached by `(mtime, len, ino)` in `state`).
+pub fn read(ctx: &CollectContext, state: &mut HistoryState, out: &mut HistoryOutput) {
+    read_pi_cached(&ctx.home.join(".pi/agent/sessions"), ctx, state, out);
+    read_kimi_cached(&ctx.home.join(".kimi-code"), ctx, state, out);
+    read_cursor_cached(&cursor_base_dir(ctx), ctx, state, out);
 }
 
 #[cfg(test)]

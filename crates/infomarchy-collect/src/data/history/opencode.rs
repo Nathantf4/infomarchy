@@ -16,7 +16,8 @@ use crate::context::CollectContext;
 use crate::data::heatmap;
 
 use super::{
-    bump_and_count, clean_session_id, is_real_file, use_process_env, HistoryOutput, HistoryState,
+    bump_and_count, clean_session_id, is_real_file, sqlite_sig, use_process_env, CachedPrompt,
+    CachedSqliteHistory, HistoryOutput, HistoryState,
 };
 
 /// One assistant message token row from `opencode.db`, feeding `usage.rs`.
@@ -45,21 +46,59 @@ pub fn opencode_db_path(ctx: &CollectContext) -> PathBuf {
     data_root.join("opencode/opencode.db")
 }
 
-/// Read OpenCode prompt history from `db_path` and fold into `out`.
+fn replay_opencode(cached: &CachedSqliteHistory, ctx: &CollectContext, out: &mut HistoryOutput) {
+    for &ts in &cached.count_timestamps {
+        bump_and_count(out, ctx.now, "opencode", ts);
+    }
+    for row in &cached.recent {
+        if heatmap::plausible_timestamp(row.ts, ctx.now) {
+            out.recent.push(RecentTask {
+                provider: "opencode".into(),
+                ts: row.ts,
+                project: row.project.clone(),
+                text: row.text.clone(),
+                session: row.session.clone(),
+                activity_cell: -1,
+                live: false,
+                window: None,
+                pid: None,
+            });
+        }
+    }
+    out.providers.opencode = ProviderHistory {
+        present: true,
+        prompts: Some(cached.prompts),
+        sessions: Some(cached.sessions),
+        ..Default::default()
+    };
+}
+
+/// Read OpenCode prompt history from `db_path` (cached by DB + WAL `(mtime, len, ino)` + `start7`).
 pub fn read_from(
     db_path: &Path,
     ctx: &CollectContext,
     state: &mut HistoryState,
     out: &mut HistoryOutput,
 ) {
+    let Some(sig) = sqlite_sig(db_path) else {
+        state.opencode = None;
+        out.providers.opencode = ProviderHistory { present: false, ..Default::default() };
+        return;
+    };
+    let start7 = out.heatmap.start;
+    if let Some(ref cached) = state.opencode
+        && cached.path == db_path
+        && cached.sig == sig
+        && cached.start7 == start7
+    {
+        replay_opencode(cached, ctx, out);
+        return;
+    }
+
     let Ok(meta) = std::fs::symlink_metadata(db_path) else {
         out.providers.opencode = ProviderHistory { present: false, ..Default::default() };
         return;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        out.providers.opencode = ProviderHistory { present: false, ..Default::default() };
-        return;
-    }
     let mtime_ms = meta
         .modified()
         .ok()
@@ -79,103 +118,107 @@ pub fn read_from(
         return;
     };
     let _ = db.busy_timeout(Duration::from_millis(250));
-    let start7 = out.heatmap.start;
 
-    let res: rusqlite::Result<(u64, u64)> = (|| {
-        // 1. Heatmap + counts over last 7 days
-        {
-            let mut stmt = db.prepare(
-                "SELECT time_created AS ts FROM message
-                  WHERE time_created >= ?1 AND json_valid(data)
-                    AND json_extract(data, '$.role') = 'user'",
-            )?;
-            let mut rows = stmt.query([start7])?;
-            while let Some(row) = rows.next()? {
-                let ts: i64 = row.get(0).unwrap_or(0);
-                if ts > 0 {
-                    bump_and_count(out, ctx.now, "opencode", ts);
-                }
+    // 1. Heatmap + counts over last 7 days
+    let mut count_timestamps = Vec::new();
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT time_created AS ts FROM message
+          WHERE time_created >= ?1 AND json_valid(data)
+            AND json_extract(data, '$.role') = 'user'",
+    ) && let Ok(mut rows) = stmt.query([start7])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            let Ok(ts) = row.get::<_, i64>(0) else {
+                continue;
+            };
+            if ts > 0 {
+                count_timestamps.push(ts);
             }
         }
+    }
 
-        // 2. Recent prompt rows (up to 2000)
-        let mut prompts = 0_u64;
-        let mut sessions = HashSet::new();
-        {
-            let mut stmt = db.prepare(
-                "SELECT m.session_id AS session, m.time_created AS ts, s.directory AS project,
-                   (SELECT json_extract(p.data, '$.text')
-                      FROM part p
-                     WHERE p.message_id = m.id AND json_valid(p.data)
-                       AND json_extract(p.data, '$.type') = 'text'
-                     ORDER BY p.time_created, p.id LIMIT 1) AS text
-                   FROM message m
-                   JOIN session s ON s.id = m.session_id
-                  WHERE m.time_created >= ?1 AND json_valid(m.data)
-                    AND json_extract(m.data, '$.role') = 'user'
-                  ORDER BY m.time_created DESC, m.id DESC
-                  LIMIT 2000",
-            )?;
-            let mut rows = stmt.query([start7])?;
-            while let Some(row) = rows.next()? {
-                let raw_session: String = row.get::<_, Option<String>>(0)?.unwrap_or_default();
-                let ts: i64 = row.get(1).unwrap_or(0);
-                let raw_project: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
-                let raw_text: Option<String> = row.get(3)?;
-                let Some(text_s) = raw_text.filter(|t| !t.is_empty()) else {
-                    continue;
-                };
-                if ts <= 0 {
-                    continue;
-                }
-                prompts += 1;
-                let session = clean_session_id(&raw_session);
-                if !session.is_empty() {
-                    sessions.insert(session.clone());
-                }
-                if heatmap::plausible_timestamp(ts, ctx.now) {
-                    out.recent.push(RecentTask {
-                        provider: "opencode".into(),
-                        ts,
-                        project: ctx.tilde(&raw_project),
-                        text: safe_prompt(&text_s),
-                        session,
-                        activity_cell: -1,
-                        live: false,
-                        window: None,
-                        pid: None,
-                    });
-                }
+    // 2. Recent prompt rows (up to 2000). P1-6: skip individual undecodable rows.
+    let mut prompts = 0_u64;
+    let mut sessions = HashSet::new();
+    let mut recent = Vec::new();
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT m.session_id AS session, m.time_created AS ts, s.directory AS project,
+           (SELECT json_extract(p.data, '$.text')
+              FROM part p
+             WHERE p.message_id = m.id AND json_valid(p.data)
+               AND json_extract(p.data, '$.type') = 'text'
+             ORDER BY p.time_created, p.id LIMIT 1) AS text
+           FROM message m
+           JOIN session s ON s.id = m.session_id
+          WHERE m.time_created >= ?1 AND json_valid(m.data)
+            AND json_extract(m.data, '$.role') = 'user'
+          ORDER BY m.time_created DESC, m.id DESC
+          LIMIT 2000",
+    ) && let Ok(mut rows) = stmt.query([start7])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            let Ok(raw_session_opt) = row.get::<_, Option<String>>(0) else {
+                continue;
+            };
+            let Ok(ts) = row.get::<_, i64>(1) else {
+                continue;
+            };
+            let Ok(raw_project_opt) = row.get::<_, Option<String>>(2) else {
+                continue;
+            };
+            let Ok(raw_text) = row.get::<_, Option<String>>(3) else {
+                continue;
+            };
+            let Some(text_s) = raw_text.filter(|t| !t.is_empty()) else {
+                continue;
+            };
+            if ts <= 0 {
+                continue;
             }
+            prompts += 1;
+            let session = clean_session_id(raw_session_opt.as_deref().unwrap_or(""));
+            if !session.is_empty() {
+                sessions.insert(session.clone());
+            }
+            recent.push(CachedPrompt {
+                ts,
+                project: ctx.tilde(raw_project_opt.as_deref().unwrap_or("")),
+                text: safe_prompt(&text_s),
+                session,
+            });
         }
+    }
 
-        // 3. Lifetime totals cached by file size:mtime
-        let (total_prompts, total_sessions) = match &state.opencode_totals {
-            Some((cached_id, p, s)) if cached_id == &identity => (*p, *s),
-            _ => {
-                let (p, s): (i64, i64) = db.query_row(
+    // 3. Lifetime totals cached by file size:mtime
+    let (total_prompts, total_sessions) = match &state.opencode_totals {
+        Some((cached_id, p, s)) if cached_id == &identity => (*p, *s),
+        _ => {
+            let (p, s) = db
+                .query_row(
                     "SELECT COUNT(*) AS prompts, COUNT(DISTINCT session_id) AS sessions
                        FROM message WHERE json_valid(data) AND json_extract(data, '$.role') = 'user'",
                     [],
-                    |r| Ok((r.get(0).unwrap_or(0), r.get(1).unwrap_or(0))),
-                )?;
-                let p = p.max(0) as u64;
-                let s = s.max(0) as u64;
-                state.opencode_totals = Some((identity, p, s));
-                (p, s)
-            }
-        };
-
-        Ok((prompts.max(total_prompts), (sessions.len() as u64).max(total_sessions)))
-    })();
-
-    let (prompts, sessions) = res.unwrap_or((0, 0));
-    out.providers.opencode = ProviderHistory {
-        present: true,
-        prompts: Some(prompts),
-        sessions: Some(sessions),
-        ..Default::default()
+                    |r| Ok((r.get::<_, i64>(0).unwrap_or(0), r.get::<_, i64>(1).unwrap_or(0))),
+                )
+                .unwrap_or((0, 0));
+            let p = p.max(0) as u64;
+            let s = s.max(0) as u64;
+            state.opencode_totals = Some((identity, p, s));
+            (p, s)
+        }
     };
+
+    let entry = CachedSqliteHistory {
+        path: db_path.to_path_buf(),
+        sig,
+        start7,
+        count_timestamps,
+        recent,
+        prompts: prompts.max(total_prompts),
+        sessions: (sessions.len() as u64).max(total_sessions),
+    };
+    replay_opencode(&entry, ctx, out);
+    state.opencode = Some(entry);
 }
 
 /// Read up to 20,000 assistant token rows from `opencode.db` for `usage.rs`.
@@ -293,5 +336,57 @@ mod tests {
         assert_eq!(out.recent[0].session, "ses_test12345");
         assert_eq!(out.recent[0].project, "~/project");
         assert_eq!(out.recent[0].text, "use ghp_[redacted]");
+    }
+
+    // P1-6 & P1-4: undecodable row (non-text JSON text field / blob directory) skipped without losing good rows
+    #[test]
+    fn opencode_skips_undecodable_row_and_caches_unchanged_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_788_500_000_000_i64;
+        let ctx = CollectContext::for_home(dir.path().to_path_buf(), now);
+        let oc_dir = dir.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&oc_dir).unwrap();
+        let db = Connection::open(oc_dir.join("opencode.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory BLOB);
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+             CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);",
+        )
+        .unwrap();
+        db.execute("INSERT INTO session VALUES ('ses_bad_1234', X'deadbeef')", []).unwrap();
+        db.execute("INSERT INTO session VALUES ('ses_ok_12345', '/tmp/ok')", []).unwrap();
+        // Newer row has BLOB directory -> row.get::<_, Option<String>>(2) fails; must skip, not abort!
+        db.execute(
+            "INSERT INTO message VALUES ('m_bad', 'ses_bad_1234', ?1, '{\"role\":\"user\"}')",
+            [now - 10_000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO part VALUES ('p_bad', 'm_bad', 'ses_bad_1234', ?1, '{\"type\":\"text\",\"text\":\"bad\"}')",
+            [now - 10_000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO message VALUES ('m_ok', 'ses_ok_12345', ?1, '{\"role\":\"user\"}')",
+            [now - 30_000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO part VALUES ('p_ok', 'm_ok', 'ses_ok_12345', ?1, '{\"type\":\"text\",\"text\":\"valid prompt\"}')",
+            [now - 30_000],
+        )
+        .unwrap();
+        drop(db);
+
+        let mut state = HistoryState::default();
+        let out = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(out.recent.len(), 1);
+        assert_eq!(out.recent[0].text, "valid prompt");
+        assert!(state.opencode.is_some());
+
+        // Second tick hits cache cleanly
+        let out2 = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(out2.recent.len(), 1);
+        assert_eq!(out2.recent[0].text, "valid prompt");
     }
 }

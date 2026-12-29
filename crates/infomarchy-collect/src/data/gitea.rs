@@ -806,9 +806,12 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
 
 // ---------------------------------------------------------------- YAML subset parser for tea/config.yml
 
+const MAX_YAML_DEPTH: usize = 32;
+
 /// Clean YAML 1.2 subset parser supporting block mappings/sequences, flow
 /// mappings/sequences, quoted/unquoted scalars, booleans, numbers, null, and
-/// comments — enough for any `tea/config.yml` and strict on syntax errors.
+/// comments — enough for any `tea/config.yml` and strict on syntax errors and
+/// nesting depth.
 fn parse_yaml_subset(input: &str) -> Result<serde_json::Value, &'static str> {
     let lines: Vec<(usize, String)> = input
         .lines()
@@ -823,7 +826,7 @@ fn parse_yaml_subset(input: &str) -> Result<serde_json::Value, &'static str> {
                 // Keep tabs out of indentation
                 return Some((usize::MAX, trimmed.to_owned()));
             }
-            Some((indent, stripped[indent..].trim_end().to_owned()))
+            Some((indent, stripped.get(indent..).unwrap_or("").trim_end().to_owned()))
         })
         .collect();
 
@@ -838,7 +841,7 @@ fn parse_yaml_subset(input: &str) -> Result<serde_json::Value, &'static str> {
     if first.starts_with('[') || first.starts_with('{') {
         let joined: String = lines.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join(" ");
         let mut p = FlowParser::new(&joined);
-        let val = p.parse_value()?;
+        let val = p.parse_value(0)?;
         p.skip_ws();
         if !p.is_eof() {
             return Err("trailing characters");
@@ -848,7 +851,7 @@ fn parse_yaml_subset(input: &str) -> Result<serde_json::Value, &'static str> {
 
     let mut idx = 0;
     let base_indent = lines[0].0;
-    parse_block(&lines, &mut idx, base_indent)
+    parse_block(&lines, &mut idx, base_indent, 0)
 }
 
 fn strip_yaml_comment(line: &str) -> String {
@@ -894,7 +897,15 @@ fn strip_yaml_comment(line: &str) -> String {
     line.to_owned()
 }
 
-fn parse_block(lines: &[(usize, String)], idx: &mut usize, min_indent: usize) -> Result<serde_json::Value, &'static str> {
+fn parse_block(
+    lines: &[(usize, String)],
+    idx: &mut usize,
+    min_indent: usize,
+    depth: usize,
+) -> Result<serde_json::Value, &'static str> {
+    if depth > MAX_YAML_DEPTH {
+        return Err("yaml nesting too deep");
+    }
     if *idx >= lines.len() || lines[*idx].0 < min_indent {
         return Ok(serde_json::Value::Null);
     }
@@ -902,18 +913,18 @@ fn parse_block(lines: &[(usize, String)], idx: &mut usize, min_indent: usize) ->
     if is_seq_line(&lines[*idx].1) {
         let mut arr = Vec::new();
         while *idx < lines.len() && lines[*idx].0 == indent && is_seq_line(&lines[*idx].1) {
-            let rest = lines[*idx].1[1..].trim_start();
+            let rest = lines[*idx].1.strip_prefix('-').unwrap_or("").trim_start();
             let item_col = indent + 2;
             *idx += 1;
             if rest.is_empty() {
                 if *idx < lines.len() && lines[*idx].0 > indent {
-                    arr.push(parse_block(lines, idx, lines[*idx].0)?);
+                    arr.push(parse_block(lines, idx, lines[*idx].0, depth + 1)?);
                 } else {
                     arr.push(serde_json::Value::Null);
                 }
             } else if let Some((k, v)) = split_yaml_mapping(rest) {
                 let mut map = serde_json::Map::new();
-                insert_map_entry(&mut map, k, v, lines, idx, item_col)?;
+                insert_map_entry(&mut map, k, v, lines, idx, item_col, depth + 1)?;
                 while *idx < lines.len() && lines[*idx].0 >= item_col && !is_seq_line(&lines[*idx].1) {
                     let sub_indent = lines[*idx].0;
                     if sub_indent != item_col {
@@ -924,11 +935,11 @@ fn parse_block(lines: &[(usize, String)], idx: &mut usize, min_indent: usize) ->
                         return Err("expected mapping key");
                     };
                     *idx += 1;
-                    insert_map_entry(&mut map, sk, sv, lines, idx, sub_indent)?;
+                    insert_map_entry(&mut map, sk, sv, lines, idx, sub_indent, depth + 1)?;
                 }
                 arr.push(serde_json::Value::Object(map));
             } else {
-                arr.push(parse_inline_value(rest)?);
+                arr.push(parse_inline_value(rest, depth + 1)?);
             }
         }
         Ok(serde_json::Value::Array(arr))
@@ -943,13 +954,13 @@ fn parse_block(lines: &[(usize, String)], idx: &mut usize, min_indent: usize) ->
                 return Err("expected mapping key");
             };
             *idx += 1;
-            insert_map_entry(&mut map, k, v, lines, idx, indent)?;
+            insert_map_entry(&mut map, k, v, lines, idx, indent, depth + 1)?;
         }
         Ok(serde_json::Value::Object(map))
     } else {
         let line = lines[*idx].1.clone();
         *idx += 1;
-        parse_inline_value(&line)
+        parse_inline_value(&line, depth + 1)
     }
 }
 
@@ -964,18 +975,22 @@ fn insert_map_entry(
     lines: &[(usize, String)],
     idx: &mut usize,
     key_indent: usize,
+    depth: usize,
 ) -> Result<(), &'static str> {
+    if depth > MAX_YAML_DEPTH {
+        return Err("yaml nesting too deep");
+    }
     let key = parse_yaml_key(raw_key)?;
     let val = if raw_val.is_empty() {
         if *idx < lines.len()
             && (lines[*idx].0 > key_indent || (lines[*idx].0 == key_indent && is_seq_line(&lines[*idx].1)))
         {
-            parse_block(lines, idx, lines[*idx].0)?
+            parse_block(lines, idx, lines[*idx].0, depth + 1)?
         } else {
             serde_json::Value::Null
         }
     } else {
-        parse_inline_value(raw_val)?
+        parse_inline_value(raw_val, depth + 1)?
     };
     map.insert(key, val);
     Ok(())
@@ -1022,7 +1037,7 @@ fn split_yaml_mapping(s: &str) -> Option<(&str, &str)> {
 fn parse_yaml_key(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
     if trimmed.starts_with('"') || trimmed.starts_with('\'') {
-        match parse_inline_value(trimmed)? {
+        match parse_inline_value(trimmed, 0)? {
             serde_json::Value::String(s) => Ok(s),
             _ => Err("invalid key"),
         }
@@ -1033,14 +1048,17 @@ fn parse_yaml_key(raw: &str) -> Result<String, &'static str> {
     }
 }
 
-fn parse_inline_value(raw: &str) -> Result<serde_json::Value, &'static str> {
+fn parse_inline_value(raw: &str, depth: usize) -> Result<serde_json::Value, &'static str> {
+    if depth > MAX_YAML_DEPTH {
+        return Err("yaml nesting too deep");
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(serde_json::Value::Null);
     }
     if trimmed.starts_with('[') || trimmed.starts_with('{') || trimmed.starts_with('"') || trimmed.starts_with('\'') {
         let mut p = FlowParser::new(trimmed);
-        let val = p.parse_value()?;
+        let val = p.parse_value(depth)?;
         p.skip_ws();
         if !p.is_eof() {
             return Err("trailing tokens");
@@ -1102,18 +1120,24 @@ impl<'a> FlowParser<'a> {
             }
         }
     }
-    fn parse_value(&mut self) -> Result<serde_json::Value, &'static str> {
+    fn parse_value(&mut self, depth: usize) -> Result<serde_json::Value, &'static str> {
+        if depth > MAX_YAML_DEPTH {
+            return Err("yaml nesting too deep");
+        }
         self.skip_ws();
         match self.peek() {
-            Some('[') => self.parse_seq(),
-            Some('{') => self.parse_map(),
+            Some('[') => self.parse_seq(depth + 1),
+            Some('{') => self.parse_map(depth + 1),
             Some('"') => Ok(serde_json::Value::String(self.parse_double_quoted()?)),
             Some('\'') => Ok(serde_json::Value::String(self.parse_single_quoted()?)),
             Some(_) => self.parse_flow_plain(),
             None => Err("unexpected eof"),
         }
     }
-    fn parse_seq(&mut self) -> Result<serde_json::Value, &'static str> {
+    fn parse_seq(&mut self, depth: usize) -> Result<serde_json::Value, &'static str> {
+        if depth > MAX_YAML_DEPTH {
+            return Err("yaml nesting too deep");
+        }
         self.bump(); // '['
         let mut items = Vec::new();
         loop {
@@ -1125,7 +1149,7 @@ impl<'a> FlowParser<'a> {
             if self.is_eof() {
                 return Err("unclosed [");
             }
-            items.push(self.parse_value()?);
+            items.push(self.parse_value(depth)?);
             self.skip_ws();
             match self.peek() {
                 Some(',') => {
@@ -1139,7 +1163,10 @@ impl<'a> FlowParser<'a> {
             }
         }
     }
-    fn parse_map(&mut self) -> Result<serde_json::Value, &'static str> {
+    fn parse_map(&mut self, depth: usize) -> Result<serde_json::Value, &'static str> {
+        if depth > MAX_YAML_DEPTH {
+            return Err("yaml nesting too deep");
+        }
         self.bump(); // '{'
         let mut map = serde_json::Map::new();
         loop {
@@ -1173,7 +1200,7 @@ impl<'a> FlowParser<'a> {
             if self.bump() != Some(':') {
                 return Err("expected : in flow map");
             }
-            let val = self.parse_value()?;
+            let val = self.parse_value(depth)?;
             map.insert(key, val);
             self.skip_ws();
             match self.peek() {
@@ -1404,6 +1431,22 @@ logins:
         assert_ne!(explicit.key, default_cfg().key);
         let rotated = gitea_config(Some(&TEA_YAML.replace("test-token", "rotated-token")), &GiteaEnv::default());
         assert_ne!(rotated.key, default_cfg().key);
+
+        // Deeply nested flow & block YAML must never overflow the stack
+        let deep_seq = format!("{}{}", "[".repeat(5000), "]".repeat(5000));
+        let deep_seq_cfg = gitea_config(Some(&deep_seq), &GiteaEnv::default());
+        assert_eq!(deep_seq_cfg.state, GiteaConfigState::Configuration);
+        assert_eq!(deep_seq_cfg.error, "cannot read tea config");
+
+        let deep_map = format!("{}{}", "{a:".repeat(5000), "}".repeat(5000));
+        assert_eq!(gitea_config(Some(&deep_map), &GiteaEnv::default()).state, GiteaConfigState::Configuration);
+
+        let mut deep_block = String::new();
+        for i in 0..200 {
+            deep_block.push_str(&" ".repeat(i * 2));
+            deep_block.push_str(&format!("k{i}:\n"));
+        }
+        assert_eq!(gitea_config(Some(&deep_block), &GiteaEnv::default()).state, GiteaConfigState::Configuration);
     }
 
     #[tokio::test]

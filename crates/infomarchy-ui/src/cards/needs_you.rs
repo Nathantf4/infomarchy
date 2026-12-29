@@ -216,16 +216,8 @@ pub fn view<'a>(ctx: ViewCtx<'a>) -> Element<'a, Msg> {
     let pad = ctx.sp(spacing::XL);
     let sm = ctx.sp(spacing::SM);
     let xs = ctx.sp(spacing::XS);
-    // Ops row divides left column by enabled ops cards (1..3); estimate inner card width cleanly.
-    let enabled_ops = ctx
-        .settings
-        .ops_order
-        .iter()
-        .filter(|id| ctx.settings.section_enabled(id))
-        .count()
-        .max(1) as f32;
-    let card_w = (ctx.width / enabled_ops).max(200.0);
-    let inner_w = (card_w - 2.0 * pad - 2.0).max(160.0);
+    // `shell/layout.rs` already passes this card's own column width in `ctx.width`.
+    let inner_w = (ctx.width - 2.0 * pad - 2.0).max(160.0);
 
     let caption_px = ctx.px(font::CAPTION);
     let body_small_px = ctx.px(font::BODY_SMALL);
@@ -505,6 +497,22 @@ mod tests {
                 provider: "claude".into(),
                 enabled: false,
             })
+        );
+    }
+
+    #[test]
+    fn header_chips_fit_on_single_row_at_2560_ops_column_width() {
+        // At 2560×1440 with 3 ops cards, layout.rs passes ~647px as ctx.width.
+        let theme = OmarchyTheme::default();
+        let pad = (spacing::XL * theme.spacing_scale * theme.font_scale).round();
+        let xs = (spacing::XS * theme.spacing_scale * theme.font_scale).round();
+        let inner_w = 647.0 - 2.0 * pad - 2.0;
+        let labels = ["ALERTS OFF", "QUIET 22–08 OFF", "Antigravity ●", "Claude ●"];
+        let total: f32 = labels.iter().map(|l| estimate_tag_width(&theme, l)).sum::<f32>()
+            + xs * (labels.len() - 1) as f32;
+        assert!(
+            total <= inner_w,
+            "chips total width {total} should fit in single row inner_w={inner_w}"
         );
     }
 }

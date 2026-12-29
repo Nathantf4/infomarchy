@@ -11,8 +11,9 @@ use std::cmp::Ordering;
 
 use iced::alignment::Horizontal;
 use iced::mouse;
+use iced::widget::text::Wrapping;
 use iced::widget::{column, container, mouse_area, row, scrollable, space, text, Row};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Element, Length, Padding};
 use infomarchy_core::machine::{GpuProc, GpuRow, ProcRow};
 use infomarchy_core::theme::{font, spacing, Rgba};
 use infomarchy_core::OmarchyTheme;
@@ -22,7 +23,8 @@ use crate::charts::{
     resolved_gpus, scroll_style, temp_text, temp_tone,
 };
 use crate::common::{color, Effect, ViewCtx};
-use crate::widgets::{card, elide_right, MONO, MONO_BOLD};
+use crate::widgets::card::{card_with_opts, CardOpts};
+use crate::widgets::{elide_right, MONO, MONO_BOLD};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SortKey {
@@ -165,7 +167,8 @@ fn proc_bar<'a>(
             .size(font_px)
             .color(color(theme.foreground))
             .width(Length::Fixed(label_w))
-            .align_x(Horizontal::Right),
+            .align_x(Horizontal::Right)
+            .wrapping(Wrapping::None),
     ]
     .spacing(spacing::SM * s)
     .width(Length::Fixed(total_w))
@@ -213,28 +216,31 @@ pub fn view<'a>(ui: &'a ProcsUi, ctx: ViewCtx<'a>) -> Element<'a, Msg> {
     let gpus = resolved_gpus(m);
     let gpu_procs = &m.gpu_procs;
 
-    // Column widths (exact QML · fs)
-    let col_pid = (56.0 * fs).round();
-    let col_name = (110.0 * fs).round();
-    let col_user = (64.0 * fs).round();
-    let col_thr = (34.0 * fs).round();
-    let col_mem = (62.0 * fs).round();
-    let col_cpu = (110.0 * fs).round();
-    let col_type = (46.0 * fs).round();
-    let col_gpu = (26.0 * fs).round();
-    let col_sm = (90.0 * fs).round();
-    let bar_label_w = (42.0 * fs).round();
+    // Column widths (adapt slightly for portrait widths like 1440px DP-1 so
+    // PROGRAM/COMMAND never starve or wrap).
+    let narrow = ctx.width < 1200.0 * fs;
+    let col_pid = ((if narrow { 48.0 } else { 56.0 }) * fs).round();
+    let col_name = ((if narrow { 92.0 } else { 110.0 }) * fs).round();
+    let col_user = ((if narrow { 54.0 } else { 64.0 }) * fs).round();
+    let col_thr = (32.0 * fs).round();
+    let col_mem = ((if narrow { 54.0 } else { 62.0 }) * fs).round();
+    let col_cpu = ((if narrow { 96.0 } else { 110.0 }) * fs).round();
+    let col_type = (42.0 * fs).round();
+    let col_gpu = (22.0 * fs).round();
+    let col_sm = ((if narrow { 72.0 } else { 90.0 }) * fs).round();
+    let bar_label_w = ((if narrow { 36.0 } else { 42.0 }) * fs).round();
+    let sb_gutter = (14.0 * fs).round();
     let sp_md = spacing::MD * s;
     let sp_sm = spacing::SM * s;
     let sp_xs = spacing::XS * s;
     let sp_lg = spacing::LG * s;
     let sp_xl = spacing::XL * s;
 
-    let inner_w = (ctx.width - sp_xl * 2.0 - sp_xl * 2.0 - 1.0).max(520.0);
+    let inner_w = (ctx.width - sp_xl * 2.0 - sp_xl * 2.0 - 1.0).max(320.0);
     let btop_w = inner_w * 0.60;
     let nvtop_w = inner_w * 0.40;
-    let cmd_w = (btop_w - col_pid - col_name - col_thr - col_user - col_mem - col_cpu - sp_md * 6.0 - 12.0).max(80.0);
-    let gpu_prog_w = (nvtop_w - col_gpu - col_pid - col_type - col_mem - col_sm - sp_md * 5.0 - 12.0).max(80.0);
+    let cmd_w = (btop_w - col_pid - col_name - col_thr - col_user - col_mem - col_cpu - sp_md * 6.0 - sb_gutter - 8.0).max(40.0);
+    let gpu_prog_w = (nvtop_w - col_gpu - col_pid - col_type - col_mem - col_sm - sp_md * 5.0 - sb_gutter - 8.0).max(36.0);
 
     // ---- LEFT (BTOP): CPU package header ----
     let mut cpu_strip_items: Vec<Element<'a, Msg>> = Vec::new();
@@ -320,7 +326,10 @@ pub fn view<'a>(ui: &'a ProcsUi, ctx: ViewCtx<'a>) -> Element<'a, Msg> {
     .width(Length::Fill);
 
     // ---- LEFT (BTOP): Per-core thread grid (C0..Cn) ----
-    let mut btop_col = column![cpu_header_row].spacing(sp_xs).width(Length::FillPortion(3));
+    let mut btop_col = column![cpu_header_row]
+        .spacing(sp_xs)
+        .width(Length::FillPortion(3))
+        .height(Length::Fill);
     if !cd.threads.is_empty() {
         let cols = core_grid_columns(cd.threads.len(), btop_w, fs);
         let mut grid_rows = column![].spacing(sp_xs).width(Length::Fill);
@@ -415,25 +424,29 @@ pub fn view<'a>(ui: &'a ProcsUi, ctx: ViewCtx<'a>) -> Element<'a, Msg> {
     // ---- LEFT (BTOP): Process table header ----
     let mem_hdr = if ui.sort == SortKey::Mem { "MEM▾" } else { "MEM" };
     let cpu_hdr = if ui.sort == SortKey::Cpu { "CPU%▾" } else { "CPU%" };
-    let table_header = row![
-        proc_header(t, "PID".into(), Length::Fixed(col_pid), Horizontal::Right, None, ui.sort),
-        proc_header(t, "PROGRAM".into(), Length::Fixed(col_name), Horizontal::Left, None, ui.sort),
-        proc_header(t, "COMMAND".into(), Length::Fill, Horizontal::Left, None, ui.sort),
-        proc_header(t, "THR".into(), Length::Fixed(col_thr), Horizontal::Right, None, ui.sort),
-        proc_header(t, "USER".into(), Length::Fixed(col_user), Horizontal::Left, None, ui.sort),
-        proc_header(t, mem_hdr.into(), Length::Fixed(col_mem), Horizontal::Right, Some(SortKey::Mem), ui.sort),
-        proc_header(t, cpu_hdr.into(), Length::Fixed(col_cpu), Horizontal::Right, Some(SortKey::Cpu), ui.sort),
-    ]
-    .spacing(sp_md)
-    .width(Length::Fill)
-    .align_y(Alignment::Center);
+    let table_header = container(
+        row![
+            proc_header(t, "PID".into(), Length::Fixed(col_pid), Horizontal::Right, None, ui.sort),
+            proc_header(t, "PROGRAM".into(), Length::Fixed(col_name), Horizontal::Left, None, ui.sort),
+            proc_header(t, "COMMAND".into(), Length::Fill, Horizontal::Left, None, ui.sort),
+            proc_header(t, "THR".into(), Length::Fixed(col_thr), Horizontal::Right, None, ui.sort),
+            proc_header(t, "USER".into(), Length::Fixed(col_user), Horizontal::Left, None, ui.sort),
+            proc_header(t, mem_hdr.into(), Length::Fixed(col_mem), Horizontal::Right, Some(SortKey::Mem), ui.sort),
+            proc_header(t, cpu_hdr.into(), Length::Fixed(col_cpu), Horizontal::Right, Some(SortKey::Cpu), ui.sort),
+        ]
+        .spacing(sp_md)
+        .width(Length::Fill)
+        .align_y(Alignment::Center),
+    )
+    .padding(Padding { right: sb_gutter, ..Default::default() })
+    .width(Length::Fill);
     btop_col = btop_col.push(table_header);
 
     // ---- LEFT (BTOP): Sorted scrollable process list ----
     let sorted = sort_procs(&p.list, ui.sort);
     let cores = m.cpu.cores.max(1);
     let scale_cores = cores.min(4) as f64;
-    let rendered_count = sorted.len().min(80);
+    let rendered_count = sorted.len().min(150);
     let proc_rows: Vec<Element<'a, Msg>> = sorted
         .into_iter()
         .take(rendered_count)
@@ -458,66 +471,85 @@ pub fn view<'a>(ui: &'a ProcsUi, ctx: ViewCtx<'a>) -> Element<'a, Msg> {
             } else {
                 t.green
             };
-            row![
-                text(pr.pid.to_string())
-                    .font(MONO)
-                    .size(cap_px)
-                    .color(color(t.text_faint()))
-                    .width(Length::Fixed(col_pid))
-                    .align_x(Horizontal::Right),
-                text(elide_right(&pr.name, col_name, cap_px))
-                    .font(name_font)
-                    .size(cap_px)
-                    .color(color(name_col))
-                    .width(Length::Fixed(col_name)),
-                text(elide_right(&cmd, cmd_w, cap_px))
-                    .font(MONO)
-                    .size(cap_px)
-                    .color(color(t.text_dim()))
-                    .width(Length::Fill),
-                text(pr.threads.to_string())
-                    .font(MONO)
-                    .size(cap_px)
-                    .color(color(t.text_faint()))
-                    .width(Length::Fixed(col_thr))
-                    .align_x(Horizontal::Right),
-                text(user_str)
-                    .font(MONO)
-                    .size(cap_px)
-                    .color(color(t.text_faint()))
-                    .width(Length::Fixed(col_user)),
-                text(fmt_bytes(pr.mem))
-                    .font(MONO)
-                    .size(cap_px)
-                    .color(color(mem_col))
-                    .width(Length::Fixed(col_mem))
-                    .align_x(Horizontal::Right),
-                proc_bar(t, cpu_frac, cpu_tone, &cpu_label, col_cpu, bar_label_w, row_h),
-            ]
-            .spacing(sp_md)
+            container(
+                row![
+                    text(pr.pid.to_string())
+                        .font(MONO)
+                        .size(cap_px)
+                        .color(color(t.text_faint()))
+                        .width(Length::Fixed(col_pid))
+                        .align_x(Horizontal::Right)
+                        .wrapping(Wrapping::None),
+                    text(elide_right(&pr.name, col_name, cap_px))
+                        .font(name_font)
+                        .size(cap_px)
+                        .color(color(name_col))
+                        .width(Length::Fixed(col_name))
+                        .wrapping(Wrapping::None),
+                    text(elide_right(&cmd, cmd_w, cap_px))
+                        .font(MONO)
+                        .size(cap_px)
+                        .color(color(t.text_dim()))
+                        .width(Length::Fill)
+                        .wrapping(Wrapping::None),
+                    text(pr.threads.to_string())
+                        .font(MONO)
+                        .size(cap_px)
+                        .color(color(t.text_faint()))
+                        .width(Length::Fixed(col_thr))
+                        .align_x(Horizontal::Right)
+                        .wrapping(Wrapping::None),
+                    text(user_str)
+                        .font(MONO)
+                        .size(cap_px)
+                        .color(color(t.text_faint()))
+                        .width(Length::Fixed(col_user))
+                        .wrapping(Wrapping::None),
+                    text(fmt_bytes(pr.mem))
+                        .font(MONO)
+                        .size(cap_px)
+                        .color(color(mem_col))
+                        .width(Length::Fixed(col_mem))
+                        .align_x(Horizontal::Right)
+                        .wrapping(Wrapping::None),
+                    proc_bar(t, cpu_frac, cpu_tone, &cpu_label, col_cpu, bar_label_w, row_h),
+                ]
+                .spacing(sp_md)
+                .width(Length::Fill)
+                .height(Length::Fixed(row_h))
+                .align_y(Alignment::Center),
+            )
             .width(Length::Fill)
             .height(Length::Fixed(row_h))
-            .align_y(Alignment::Center)
+            .clip(true)
             .into()
         })
         .collect();
 
-    // Bounded viewport height so an outer scrollable never collapses Length::Fill.
-    let list_h = ((rendered_count.clamp(8, 28) as f32) * row_h).min(520.0 * fs);
-    let proc_scroll = scrollable(column(proc_rows).width(Length::Fill))
-        .direction(scrollable::Direction::Vertical(
-            scrollable::Scrollbar::new()
-                .width((10.0 * fs).round())
-                .scroller_width((6.0 * fs).round()),
-        ))
-        .style(scroll_style(t))
-        .width(Length::Fill)
-        .height(Length::Fixed(list_h))
-        .on_scroll(|vp| Msg::Scrolled(vp.absolute_offset().y));
+    // Fill all available card height (portrait DP-1 + landscape DP-3) while
+    // keeping a right gutter so the scrollbar NEVER covers the CPU% digits.
+    let proc_scroll = scrollable(
+        container(column(proc_rows).width(Length::Fill))
+            .padding(Padding { right: sb_gutter, ..Default::default() })
+            .width(Length::Fill),
+    )
+    .direction(scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new()
+            .width((8.0 * fs).round())
+            .scroller_width((5.0 * fs).round())
+            .margin(2.0),
+    ))
+    .style(scroll_style(t))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .on_scroll(|vp| Msg::Scrolled(vp.absolute_offset().y));
     btop_col = btop_col.push(proc_scroll);
 
     // ---- RIGHT (NVTOP): Multi-GPU headers + GPU process table + legend ----
-    let mut nvtop_col = column![].spacing(sp_xs).width(Length::FillPortion(2));
+    let mut nvtop_col = column![]
+        .spacing(sp_xs)
+        .width(Length::FillPortion(2))
+        .height(Length::Fill);
     for g in &gpus {
         let (lbl, val) = format_nvtop_gpu_header(g, gpu_procs);
         let tone = if g.util > 85.0 { t.red } else { t.magenta };
@@ -544,7 +576,8 @@ pub fn view<'a>(ui: &'a ProcsUi, ctx: ViewCtx<'a>) -> Element<'a, Msg> {
         .width(Length::Fill)
         .align_y(Alignment::Center),
     )
-    .padding(iced::Padding { top: sp_xs, ..Default::default() });
+    .padding(Padding { top: sp_xs, right: sb_gutter, ..Default::default() })
+    .width(Length::Fill);
     nvtop_col = nvtop_col.push(gpu_table_hdr);
 
     if gpu_procs.is_empty() {
@@ -555,7 +588,7 @@ pub fn view<'a>(ui: &'a ProcsUi, ctx: ViewCtx<'a>) -> Element<'a, Msg> {
         };
         nvtop_col = nvtop_col.push(
             container(text(empty).font(MONO).size(body_sm_px).color(color(t.text_faint())))
-                .height(Length::Fixed((list_h - 32.0 * fs).max(40.0))),
+                .height(Length::Fill),
         );
     } else {
         let mut gpu_sorted: Vec<&GpuProc> = gpu_procs.iter().collect();
@@ -588,52 +621,65 @@ pub fn view<'a>(ui: &'a ProcsUi, ctx: ViewCtx<'a>) -> Element<'a, Msg> {
                 let vram_str = gp.vram.map_or("—".to_owned(), fmt_bytes);
                 let sm_label = gp.sm.map_or("—".to_owned(), |v| format!("{:.0}%", v.round()));
                 let sm_frac = (gp.sm.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0) as f32;
-                row![
-                    text(gp.gpu.to_string())
-                        .font(MONO)
-                        .size(cap_px)
-                        .color(color(t.text_faint()))
-                        .width(Length::Fixed(col_gpu)),
-                    text(gp.pid.to_string())
-                        .font(MONO)
-                        .size(cap_px)
-                        .color(color(t.text_faint()))
-                        .width(Length::Fixed(col_pid))
-                        .align_x(Horizontal::Right),
-                    container(badge)
-                        .width(Length::Fixed(col_type))
-                        .align_y(Alignment::Center),
-                    text(elide_right(&prog, gpu_prog_w, cap_px))
-                        .font(MONO)
-                        .size(cap_px)
-                        .color(color(t.foreground))
-                        .width(Length::Fill),
-                    text(vram_str)
-                        .font(MONO)
-                        .size(cap_px)
-                        .color(color(t.foreground))
-                        .width(Length::Fixed(col_mem))
-                        .align_x(Horizontal::Right),
-                    proc_bar(t, sm_frac, tone, &sm_label, col_sm, bar_label_w, row_h),
-                ]
-                .spacing(sp_md)
+                container(
+                    row![
+                        text(gp.gpu.to_string())
+                            .font(MONO)
+                            .size(cap_px)
+                            .color(color(t.text_faint()))
+                            .width(Length::Fixed(col_gpu))
+                            .wrapping(Wrapping::None),
+                        text(gp.pid.to_string())
+                            .font(MONO)
+                            .size(cap_px)
+                            .color(color(t.text_faint()))
+                            .width(Length::Fixed(col_pid))
+                            .align_x(Horizontal::Right)
+                            .wrapping(Wrapping::None),
+                        container(badge)
+                            .width(Length::Fixed(col_type))
+                            .align_y(Alignment::Center),
+                        text(elide_right(&prog, gpu_prog_w, cap_px))
+                            .font(MONO)
+                            .size(cap_px)
+                            .color(color(t.foreground))
+                            .width(Length::Fill)
+                            .wrapping(Wrapping::None),
+                        text(vram_str)
+                            .font(MONO)
+                            .size(cap_px)
+                            .color(color(t.foreground))
+                            .width(Length::Fixed(col_mem))
+                            .align_x(Horizontal::Right)
+                            .wrapping(Wrapping::None),
+                        proc_bar(t, sm_frac, tone, &sm_label, col_sm, bar_label_w, row_h),
+                    ]
+                    .spacing(sp_md)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(row_h))
+                    .align_y(Alignment::Center),
+                )
                 .width(Length::Fill)
                 .height(Length::Fixed(row_h))
-                .align_y(Alignment::Center)
+                .clip(true)
                 .into()
             })
             .collect();
 
-        let gpu_list_h = (list_h - (gpus.len() as f32 * 26.0 * fs)).max(120.0 * fs);
-        let gpu_scroll = scrollable(column(gpu_rows).spacing(2.0).width(Length::Fill))
-            .direction(scrollable::Direction::Vertical(
-                scrollable::Scrollbar::new()
-                    .width((10.0 * fs).round())
-                    .scroller_width((6.0 * fs).round()),
-            ))
-            .style(scroll_style(t))
-            .width(Length::Fill)
-            .height(Length::Fixed(gpu_list_h));
+        let gpu_scroll = scrollable(
+            container(column(gpu_rows).spacing(2.0).width(Length::Fill))
+                .padding(Padding { right: sb_gutter, ..Default::default() })
+                .width(Length::Fill),
+        )
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width((8.0 * fs).round())
+                .scroller_width((5.0 * fs).round())
+                .margin(2.0),
+        ))
+        .style(scroll_style(t))
+        .width(Length::Fill)
+        .height(Length::Fill);
         nvtop_col = nvtop_col.push(gpu_scroll);
     }
 
@@ -652,13 +698,20 @@ pub fn view<'a>(ui: &'a ProcsUi, ctx: ViewCtx<'a>) -> Element<'a, Msg> {
 
     let body = row![btop_col, divider_v(t), nvtop_col]
         .spacing(sp_xl)
-        .width(Length::Fill);
+        .width(Length::Fill)
+        .height(Length::Fill);
 
     let hint = format!(
         "{} procs · {} threads · click CPU%/MEM to sort",
         p.total, p.threads
     );
-    card(t, "PROCESSES · BTOP + NVTOP", &hint, body.into())
+    card_with_opts(
+        t,
+        "PROCESSES · BTOP + NVTOP",
+        &hint,
+        CardOpts { fill_height: true, ..Default::default() },
+        body.into(),
+    )
 }
 
 #[cfg(test)]

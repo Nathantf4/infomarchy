@@ -1,7 +1,7 @@
 //! `codex` history reader (`codexHistory()`, `codexSessionDirectories()`,
 //! `rolloutSessionId()`, `rolloutCwd()` in `collector.ts`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -14,9 +14,11 @@ use crate::context::CollectContext;
 use crate::data::heatmap;
 
 use super::{
-    bump_and_count, clean_session_id, json_f64, ls_names, parse_iso_ms, parse_json_bounded_depth,
-    read_history_tail, read_regular_file_head, read_regular_file_limited, use_process_env,
-    HistoryOutput, HistoryState, MAX_COLLECTION_ITEMS, MAX_FILE_BYTES,
+    bump_and_count, clean_session_id, file_sig, json_f64, ls_names, parse_iso_ms,
+    parse_json_bounded_depth, read_history_tail, read_regular_file_head,
+    read_regular_file_limited, use_process_env, CachedCodexHist, CachedCodexIndex,
+    CachedCodexRollout, CachedRawRow, HistoryOutput, HistoryState, MAX_COLLECTION_ITEMS,
+    MAX_FILE_BYTES,
 };
 
 /// Metadata from the first 4 KiB of a Codex rollout JSONL file.
@@ -78,6 +80,15 @@ pub fn codex_session_directories(
     base: &Path,
     home: &Path,
 ) -> (HashMap<String, String>, HashMap<String, CodexRollout>) {
+    let mut cache = HashMap::new();
+    codex_session_directories_cached(base, home, &mut cache)
+}
+
+fn codex_session_directories_cached(
+    base: &Path,
+    home: &Path,
+    cache: &mut HashMap<PathBuf, CachedCodexRollout>,
+) -> (HashMap<String, String>, HashMap<String, CodexRollout>) {
     let mut dirs = HashMap::new();
     let mut rollouts = HashMap::new();
     let root = base.join("sessions");
@@ -116,41 +127,55 @@ pub fn codex_session_directories(
     }
 
     let home_str = home.to_string_lossy();
+    let mut live_paths = HashSet::with_capacity(files.len());
     for path in files.into_iter().take(MAX_COLLECTION_ITEMS) {
-        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let id = rollout_session_id(fname);
-        if id.is_empty() || dirs.contains_key(&id) {
+        live_paths.insert(path.clone());
+        let Some(sig) = file_sig(&path) else {
             continue;
-        }
-        let head = read_regular_file_head(&path, 4096).unwrap_or_default();
-        let cwd = rollout_cwd(&head);
-        if !cwd.is_empty() {
-            let short = home_relative(&cwd, &home_str);
-            let started_at = ROLLOUT_TS_RE
-                .captures(&head)
-                .and_then(|c| c.get(1))
-                .and_then(|m| parse_iso_ms(m.as_str()))
-                .unwrap_or(0);
-            dirs.insert(id.clone(), short.clone());
-            rollouts.insert(id, CodexRollout { path, cwd: short, started_at });
+        };
+        let entry = if let Some(hit) = cache.get(&path)
+            && hit.sig == sig
+        {
+            hit.rollout.clone()
+        } else {
+            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let id = rollout_session_id(fname);
+            let parsed = if id.is_empty() {
+                None
+            } else {
+                let head = read_regular_file_head(&path, 4096).unwrap_or_default();
+                let cwd = rollout_cwd(&head);
+                if cwd.is_empty() {
+                    None
+                } else {
+                    let short = home_relative(&cwd, &home_str);
+                    let started_at = ROLLOUT_TS_RE
+                        .captures(&head)
+                        .and_then(|c| c.get(1))
+                        .and_then(|m| parse_iso_ms(m.as_str()))
+                        .unwrap_or(0);
+                    Some((id, CodexRollout { path: path.clone(), cwd: short, started_at }))
+                }
+            };
+            cache.insert(path, CachedCodexRollout { sig, rollout: parsed.clone() });
+            parsed
+        };
+        if let Some((id, rollout)) = entry
+            && !dirs.contains_key(&id)
+        {
+            dirs.insert(id.clone(), rollout.cwd.clone());
+            rollouts.insert(id, rollout);
         }
     }
+    cache.retain(|k, _| live_paths.contains(k));
 
     (dirs, rollouts)
 }
 
-/// Read Codex history, rollouts, and session index from `base`.
-pub fn read_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput) {
-    if !base.exists() {
-        out.providers.codex = ProviderHistory { present: false, ..Default::default() };
-        return;
-    }
-
-    let (directories, rollouts) = codex_session_directories(base, &ctx.home);
-    out.codex_rollouts = rollouts;
-
-    let hist = read_history_tail(&base.join("history.jsonl"), MAX_FILE_BYTES).unwrap_or_default();
+fn parse_codex_history_file(path: &Path) -> (u64, Vec<CachedRawRow>) {
+    let hist = read_history_tail(path, MAX_FILE_BYTES).unwrap_or_default();
     let mut prompts = 0_u64;
+    let mut entries = Vec::new();
     for line in hist.split('\n').filter(|l| !l.is_empty()) {
         let Some(e) = parse_json_bounded_depth(line, 2048, 12) else {
             continue;
@@ -161,29 +186,15 @@ pub fn read_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput) {
             continue;
         }
         prompts += 1;
-        bump_and_count(out, ctx.now, "codex", ts);
-        if heatmap::plausible_timestamp(ts, ctx.now) {
-            let raw_sid = e.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
-            let clean_sid = clean_session_id(raw_sid);
-            let project = directories.get(&clean_sid).cloned().unwrap_or_default();
-            let text = e.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            out.recent.push(RecentTask {
-                provider: "codex".into(),
-                ts,
-                project,
-                text: safe_prompt(text),
-                session: raw_sid.to_owned(),
-                activity_cell: -1,
-                live: false,
-                window: None,
-                pid: None,
-            });
-        }
+        let raw_sid = e.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+        let text = e.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        entries.push(CachedRawRow { ts, session: raw_sid.to_owned(), text: safe_prompt(text) });
     }
+    (prompts, entries)
+}
 
-    let index_txt =
-        read_regular_file_limited(&base.join("session_index.jsonl"), MAX_FILE_BYTES, 75)
-            .unwrap_or_default();
+fn parse_codex_index_file(path: &Path) -> (Vec<CodexThread>, u64) {
+    let index_txt = read_regular_file_limited(path, MAX_FILE_BYTES, 75).unwrap_or_default();
     let mut threads = Vec::new();
     for line in index_txt.split('\n').filter(|l| !l.is_empty()) {
         let Some(e) = parse_json_bounded_depth(line, 2048, 12) else {
@@ -200,6 +211,96 @@ pub fn read_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput) {
     threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
     let thread_count = threads.len() as u64;
     threads.truncate(8);
+    (threads, thread_count)
+}
+
+/// Read Codex history, rollouts, and session index from `base` (uncached).
+pub fn read_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput) {
+    let mut temp_state = HistoryState::default();
+    read_from_cached(base, ctx, &mut temp_state, out);
+}
+
+fn read_from_cached(
+    base: &Path,
+    ctx: &CollectContext,
+    state: &mut HistoryState,
+    out: &mut HistoryOutput,
+) {
+    if !base.exists() {
+        out.providers.codex = ProviderHistory { present: false, ..Default::default() };
+        return;
+    }
+
+    let (directories, rollouts) =
+        codex_session_directories_cached(base, &ctx.home, &mut state.codex_rollouts);
+    out.codex_rollouts = rollouts;
+
+    let hist_path = base.join("history.jsonl");
+    let (prompts, hist_entries) = match file_sig(&hist_path) {
+        Some(sig) => {
+            let hit = state
+                .codex_hist
+                .as_ref()
+                .filter(|c| c.path == hist_path && c.sig == sig);
+            if let Some(c) = hit {
+                (c.prompts, c.rows.clone())
+            } else {
+                let (p, rows) = parse_codex_history_file(&hist_path);
+                state.codex_hist =
+                    Some(CachedCodexHist { path: hist_path, sig, prompts: p, rows: rows.clone() });
+                (p, rows)
+            }
+        }
+        None => {
+            state.codex_hist = None;
+            (0, Vec::new())
+        }
+    };
+
+    for row in hist_entries {
+        bump_and_count(out, ctx.now, "codex", row.ts);
+        if heatmap::plausible_timestamp(row.ts, ctx.now) {
+            let clean_sid = clean_session_id(&row.session);
+            let project = directories.get(&clean_sid).cloned().unwrap_or_default();
+            out.recent.push(RecentTask {
+                provider: "codex".into(),
+                ts: row.ts,
+                project,
+                text: row.text,
+                session: row.session,
+                activity_cell: -1,
+                live: false,
+                window: None,
+                pid: None,
+            });
+        }
+    }
+
+    let idx_path = base.join("session_index.jsonl");
+    let (threads, thread_count) = match file_sig(&idx_path) {
+        Some(sig) => {
+            let hit = state
+                .codex_index
+                .as_ref()
+                .filter(|c| c.path == idx_path && c.sig == sig);
+            if let Some(c) = hit {
+                (c.threads.clone(), c.thread_count)
+            } else {
+                let (threads, thread_count) = parse_codex_index_file(&idx_path);
+                state.codex_index = Some(CachedCodexIndex {
+                    path: idx_path,
+                    sig,
+                    threads: threads.clone(),
+                    thread_count,
+                });
+                (threads, thread_count)
+            }
+        }
+        None => {
+            state.codex_index = None;
+            (Vec::new(), 0)
+        }
+    };
 
     out.providers.codex = ProviderHistory {
         present: true,
@@ -210,9 +311,9 @@ pub fn read_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput) {
     };
 }
 
-/// Read new history for this tick and fold it into `out`.
-pub fn read(ctx: &CollectContext, _state: &mut HistoryState, out: &mut HistoryOutput) {
-    read_from(&codex_base_dir(ctx), ctx, out);
+/// Read new history for this tick (cached by `(mtime, len, ino)` in `state`).
+pub fn read(ctx: &CollectContext, state: &mut HistoryState, out: &mut HistoryOutput) {
+    read_from_cached(&codex_base_dir(ctx), ctx, state, out);
 }
 
 #[cfg(test)]

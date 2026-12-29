@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
@@ -22,6 +22,7 @@ use infomarchy_core::swarm::{
     MemberState, Swarm, SwarmBoardState, SwarmBrief, SwarmCounts, SwarmMember, SwarmPost,
     SwarmThread,
 };
+use nix::fcntl::OFlag;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -52,14 +53,14 @@ static ROLE_RE: LazyLock<Regex> =
 static MONITOR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^monitor(-\d+)?$").expect("static regex"));
 static ID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[\w-]{8,64}$").expect("static regex"));
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{8,64}$").expect("static regex"));
 static BACKTICK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"`([^`]+)`").expect("static regex"));
 static BOLD_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\*\*([^*]+)\*\*").expect("static regex"));
 static WS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("static regex"));
 static PATH_CANDIDATE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:~|/)(?:/?[\w.@+-]+){3,}/?").expect("static regex"));
+    LazyLock::new(|| Regex::new(r"(?:~|/)(?:/?[A-Za-z0-9_.@+-]+){3,}/?").expect("static regex"));
 static MENTIONS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(?:@#?[A-Za-z0-9_-]+[\s,:–—-]*)+").expect("static regex"));
 static SINGLE_MENTION_RE: LazyLock<Regex> =
@@ -88,7 +89,7 @@ static BRIEF_BOILERPLATE_RE: LazyLock<Regex> = LazyLock::new(|| {
 static BRIEF_ARTICLE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:the|a|an|this\s+swarm's)\s+").expect("static regex"));
 static BRIEF_ASSIGN_MENTION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^@([\w-]+)").expect("static regex"));
+    LazyLock::new(|| Regex::new(r"^@([A-Za-z0-9_-]+)").expect("static regex"));
 static BACKGROUND_TASK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"background task with task id: (\S+)").expect("static regex"));
 static TASKS_STOPPED_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -119,7 +120,8 @@ pub fn unquote(v: Option<&Value>) -> String {
         other => other.to_string(),
     };
     if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        serde_json::from_str::<String>(&s).unwrap_or_else(|_| s[1..s.len() - 1].to_owned())
+        serde_json::from_str::<String>(&s)
+            .unwrap_or_else(|_| s.get(1..s.len() - 1).unwrap_or(s.as_str()).to_owned())
     } else {
         s
     }
@@ -275,8 +277,11 @@ fn strip_leading_member_name(s: &str, name: &str) -> String {
     if idx < bytes.len() && bytes[idx] == b'@' {
         idx += 1;
     }
-    let rem = &s[idx..];
-    if rem.len() < name.len() || !rem[..name.len()].eq_ignore_ascii_case(name) {
+    let rem = s.get(idx..).unwrap_or("");
+    if !rem
+        .get(..name.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
+    {
         return s.to_owned();
     }
     let after_name = idx + name.len();
@@ -290,14 +295,18 @@ fn strip_leading_member_name(s: &str, name: &str) -> String {
     while cur < bytes.len() && matches!(bytes[cur], b'`' | b'\'' | b'"' | b'*') {
         cur += 1;
     }
-    let mut tail = s[cur..].trim_start();
+    let mut tail = s.get(cur..).unwrap_or("").trim_start();
     if let Some(rest) = tail.strip_prefix([',', ':', '-', '–', '—']) {
         tail = rest.trim_start();
-    } else if tail.len() >= 2
-        && tail[..2].eq_ignore_ascii_case("is")
-        && tail.as_bytes().get(2).is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+    } else if tail
+        .get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("is"))
+        && tail
+            .as_bytes()
+            .get(2)
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
     {
-        tail = tail[2..].trim_start();
+        tail = tail.get(2..).unwrap_or("").trim_start();
     }
     tail.to_owned()
 }
@@ -651,6 +660,40 @@ pub fn summarize_lines(lines: &[String]) -> TranscriptSummary {
     TranscriptSummary { idle, activity, last_type, last_status, bg }
 }
 
+/// Open a regular file with `O_NOFOLLOW | O_NONBLOCK`, rejecting symlinks,
+/// FIFOs, sockets, and directories.
+fn open_regular_nofollow(path: &Path) -> Option<(File, std::fs::Metadata)> {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+        .open(path)
+        .ok()?;
+    let meta = f.metadata().ok()?;
+    meta.is_file().then_some((f, meta))
+}
+
+fn read_regular_string_limited(path: &Path, max_bytes: usize) -> Option<String> {
+    let (mut f, meta) = open_regular_nofollow(path)?;
+    if meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let room = max_bytes.saturating_sub(out.len());
+        let to_read = chunk.len().min(room + 1);
+        let n = f.read(&mut chunk[..to_read]).ok()?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > max_bytes {
+            return None;
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
 /// Drops background commands whose completion notice waits in `messages/undelivered/`.
 pub fn active_background_commands(
     conv_dir: &Path,
@@ -670,11 +713,7 @@ pub fn active_background_commands(
             continue;
         }
         let p = dir.join(format!("{id}.json"));
-        let Ok(meta) = std::fs::metadata(&p) else { continue };
-        if meta.len() > 512 * 1024 {
-            continue;
-        }
-        let Ok(txt) = std::fs::read_to_string(&p) else { continue };
+        let Some(txt) = read_regular_string_limited(&p, 512 * 1024) else { continue };
         let Some(msg) = parse_obj(&txt) else { continue };
         let sender = msg.get("sender").and_then(|v| v.as_str()).unwrap_or("");
         let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
@@ -694,8 +733,9 @@ pub fn active_background_commands(
 }
 
 fn mtime_ms(path: &Path) -> i64 {
-    std::fs::metadata(path)
+    std::fs::symlink_metadata(path)
         .ok()
+        .filter(|m| !m.file_type().is_symlink() && m.is_file())
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
@@ -716,8 +756,8 @@ fn bg_task_mtime(conv_dir: &Path, commands: &[(String, String)]) -> i64 {
 }
 
 fn read_tail_lines(path: &Path, max_bytes: usize) -> Option<Vec<String>> {
-    let mut f = File::open(path).ok()?;
-    let size = f.metadata().ok()?.len() as usize;
+    let (mut f, meta) = open_regular_nofollow(path)?;
+    let size = meta.len() as usize;
     let start = size.saturating_sub(max_bytes);
     f.seek(SeekFrom::Start(start as u64)).ok()?;
     let mut buf = vec![0u8; size - start];
@@ -865,8 +905,9 @@ pub fn sync_board(path: &Path, cache: Option<BoardCache>, lead: &str) -> BoardCa
         c.max_team_seq = c.last_by_agent.values().map(|p| p.seq).max().unwrap_or(0);
     }
 
-    let Ok(mut f) = File::open(path) else { return c };
-    let Ok(st) = f.metadata() else { return c };
+    let Some((mut f, st)) = open_regular_nofollow(path) else {
+        return c;
+    };
     let ino = st.ino();
     let size = st.len();
     if c.ino != ino || size < c.offset {
@@ -1106,11 +1147,7 @@ pub fn plan_threads(plan: Option<&Value>) -> ParsedPlan {
 }
 
 fn read_json_bounded(path: &Path, limit: u64) -> Option<Value> {
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > limit {
-        return None;
-    }
-    let txt = std::fs::read_to_string(path).ok()?;
+    let txt = read_regular_string_limited(path, limit as usize)?;
     serde_json::from_str(&txt).ok()
 }
 
@@ -1120,7 +1157,10 @@ fn transcript_summary(
     used: &mut HashSet<String>,
 ) -> Option<(TranscriptSummary, i64)> {
     let path = conv_dir.join(".system_generated/logs/transcript.jsonl");
-    let st = std::fs::metadata(&path).ok()?;
+    let st = std::fs::symlink_metadata(&path).ok()?;
+    if st.file_type().is_symlink() || !st.is_file() {
+        return None;
+    }
     let mtime = st
         .modified()
         .ok()
@@ -1599,12 +1639,13 @@ fn build_swarm_with_meta(
             && counts.review == 0
             && counts.error == 0);
 
+    let id_short = slice_chars(id, 8);
     let title_src = if !plan.title.is_empty() {
         plan.title.as_str()
     } else if !roster_title.is_empty() {
         roster_title
     } else {
-        &id[..id.len().min(8)]
+        id_short.as_str()
     };
 
     let head = board.head;
@@ -2399,5 +2440,67 @@ mod tests {
         let (state, _) = collect_swarms_with_opts(&agy, infomarchy_core::now_ms(), Some(&[]), None);
         assert_eq!(state.live.len(), SHOWN_SWARMS);
         assert_eq!(state.more.len(), MAX_SWARMS - SHOWN_SWARMS);
+    }
+
+    // P0-1: em-dash & multi-byte UTF-8 after @mention must NEVER panic
+    #[test]
+    fn brief_of_and_clean_post_handle_multibyte_utf8_without_panicking() {
+        assert_eq!(brief_of("@w1 — build the thing.", "w1"), "— build the thing");
+        assert_eq!(brief_of("@w1 w1 — build the thing.", "w1"), "Build the thing");
+        assert_eq!(brief_of("@w1 `w1`—build the thing.", "w1"), "Build the thing");
+        assert_eq!(brief_of("@w1 w1 —日本語テスト", "w1"), "日本語テスト");
+        assert_eq!(brief_of("@w1 😀 emoji brief", "w1"), "😀 emoji brief");
+        assert_eq!(brief_of("@w1 w1 is the builder.", "w1"), "Builder");
+        assert_eq!(brief_of("@ab — short name em-dash", "ab"), "— short name em-dash");
+        assert_eq!(brief_of("@ab ab — short name em-dash", "ab"), "Short name em-dash");
+
+        let c = clean_post("@coordinator — [done] 日本語 — shipped.", 160, true);
+        assert_eq!(c.to, vec!["coordinator"]);
+        assert_eq!(c.tag, "done");
+        assert_eq!(c.text, "日本語 — shipped.");
+
+        // E2E board with em-dash brief post
+        let dir = tempfile::tempdir().unwrap();
+        let agy = dir.path().join("agy-utf8");
+        let sid = "aaaaaaaa-1111-2222-3333-444444444444";
+        let sw = agy.join("brain").join(sid).join(".system_generated/swarm");
+        std::fs::create_dir_all(&sw).unwrap();
+        std::fs::create_dir_all(agy.join("presence")).unwrap();
+        std::fs::write(
+            sw.join("members.json"),
+            json!({
+                "title": "UTF-8 Swarm",
+                "members": {
+                    "coordinator": {"conversation_id": sid, "role": "coordinator", "phase": "RUNNING"},
+                    "w1": {"conversation_id": "bbbbbbbb-1111", "role": "worker", "phase": "RUNNING"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            sw.join("board.jsonl"),
+            json!({"seq": 1, "agent": "coordinator", "kind": "brief", "text": "@w1 — handle em-dash safely.", "time": "2026-12-28 15:00:00"}).to_string() + "\n",
+        )
+        .unwrap();
+        let (res, _) = collect_swarms_with_opts(&agy, infomarchy_core::now_ms(), Some(&[]), None);
+        assert_eq!(res.live.len(), 1);
+        let w1 = res.live[0].members.iter().find(|m| m.name == "w1").unwrap();
+        assert_eq!(w1.task, "— handle em-dash safely");
+    }
+
+    // P2: O_NOFOLLOW rejects symlinked swarm files
+    #[test]
+    fn nofollow_rejects_symlinks_in_swarm_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.json");
+        std::fs::write(&real, "{\"ok\":true}\n").unwrap();
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_json_bounded(&real, 4096).is_some());
+        assert!(read_json_bounded(&link, 4096).is_none());
+        assert!(read_tail_lines(&real, 4096).is_some());
+        assert!(read_tail_lines(&link, 4096).is_none());
+        assert_eq!(mtime_ms(&link), 0);
     }
 }

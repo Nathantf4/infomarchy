@@ -15,9 +15,10 @@ use crate::context::CollectContext;
 use crate::data::heatmap;
 
 use super::{
-    bump_and_count, clean_session_id, is_real_dir, json_f64, ls_names, parse_iso_ms,
+    bump_and_count, clean_session_id, file_sig, is_real_dir, json_f64, ls_names, parse_iso_ms,
     parse_json_bounded_depth, read_history_tail, read_regular_file_limited, use_process_env,
-    HistoryOutput, HistoryState, MAX_COLLECTION_ITEMS, MAX_FILE_BYTES,
+    CachedGrokBot, CachedGrokFile, CachedRawRow, FileSig, HistoryOutput, HistoryState,
+    MAX_COLLECTION_ITEMS, MAX_FILE_BYTES,
 };
 
 pub const MAX_GROK_BOT_CARDS: usize = 12;
@@ -73,14 +74,42 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Read Grok CLI prompt history and session dirs from `base`.
+fn parse_grok_prompt_file(path: &Path) -> Vec<CachedRawRow> {
+    let history = read_history_tail(path, MAX_FILE_BYTES).unwrap_or_default();
+    let mut rows = Vec::new();
+    for line in history.split('\n').filter(|l| !l.is_empty()) {
+        let Some(e) = parse_json_bounded_depth(line, 2048, 12) else {
+            continue;
+        };
+        let Some(ts) = e.get("timestamp").and_then(|v| v.as_str()).and_then(parse_iso_ms) else {
+            continue;
+        };
+        let session = e.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+        let prompt = e.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+        rows.push(CachedRawRow { ts, session: session.to_owned(), text: safe_prompt(prompt) });
+    }
+    rows
+}
+
+/// Read Grok CLI prompt history and session dirs from `base` (uncached).
 pub fn read_grok_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput) {
+    let mut temp_state = HistoryState::default();
+    read_grok_cached(base, ctx, &mut temp_state, out);
+}
+
+fn read_grok_cached(
+    base: &Path,
+    ctx: &CollectContext,
+    state: &mut HistoryState,
+    out: &mut HistoryOutput,
+) {
     if !base.exists() {
         out.providers.grok = ProviderHistory { present: false, ..Default::default() };
         return;
     }
 
     let mut session_ids = HashSet::new();
+    let mut seen_prompt_files = HashSet::new();
     let sessions_root = base.join("sessions");
     for dir in ls_names(&sessions_root) {
         let full = sessions_root.join(&dir);
@@ -93,33 +122,38 @@ pub fn read_grok_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput
         let project_abs = cwd_file.unwrap_or_else(|| decode_project_dir(&dir));
         let project = ctx.tilde(&project_abs);
 
-        let history =
-            read_history_tail(&full.join("prompt_history.jsonl"), MAX_FILE_BYTES).unwrap_or_default();
-        for line in history.split('\n').filter(|l| !l.is_empty()) {
-            let Some(e) = parse_json_bounded_depth(line, 2048, 12) else {
-                continue;
+        let prompt_path = full.join("prompt_history.jsonl");
+        if let Some(sig) = file_sig(&prompt_path) {
+            seen_prompt_files.insert(prompt_path.clone());
+            let rows = if let Some(hit) = state.grok_prompts.get(&prompt_path)
+                && hit.sig == sig
+            {
+                hit.rows.clone()
+            } else {
+                let parsed = parse_grok_prompt_file(&prompt_path);
+                state
+                    .grok_prompts
+                    .insert(prompt_path, CachedGrokFile { sig, rows: parsed.clone() });
+                parsed
             };
-            let Some(ts) = e.get("timestamp").and_then(|v| v.as_str()).and_then(parse_iso_ms) else {
-                continue;
-            };
-            let session = e.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
-            if !session.is_empty() {
-                session_ids.insert(session.to_owned());
-            }
-            bump_and_count(out, ctx.now, "grok", ts);
-            if heatmap::plausible_timestamp(ts, ctx.now) {
-                let prompt = e.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-                out.recent.push(RecentTask {
-                    provider: "grok".into(),
-                    ts,
-                    project: project.clone(),
-                    text: safe_prompt(prompt),
-                    session: session.to_owned(),
-                    activity_cell: -1,
-                    live: false,
-                    window: None,
-                    pid: None,
-                });
+            for row in rows {
+                if !row.session.is_empty() {
+                    session_ids.insert(row.session.clone());
+                }
+                bump_and_count(out, ctx.now, "grok", row.ts);
+                if heatmap::plausible_timestamp(row.ts, ctx.now) {
+                    out.recent.push(RecentTask {
+                        provider: "grok".into(),
+                        ts: row.ts,
+                        project: project.clone(),
+                        text: row.text,
+                        session: row.session,
+                        activity_cell: -1,
+                        live: false,
+                        window: None,
+                        pid: None,
+                    });
+                }
             }
         }
 
@@ -133,6 +167,7 @@ pub fn read_grok_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput
             }
         }
     }
+    state.grok_prompts.retain(|k, _| seen_prompt_files.contains(k));
 
     // Active sessions (optional). Note `ProviderHistory.active` is `Option<Vec<String>>` in core.
     let active_ids = read_regular_file_limited(&base.join("active_sessions.json"), MAX_FILE_BYTES, 75)
@@ -329,11 +364,38 @@ pub fn read_grok_bot_from(dir: &Path, now: i64) -> GrokBotState {
     GrokBotState { present: true, sessions, unread, awaiting, selected, bots }
 }
 
-/// Read Grok + Grok Bot history for this tick.
-pub fn read(ctx: &CollectContext, _state: &mut HistoryState, out: &mut HistoryOutput) {
-    read_grok_from(&grok_base_dir(ctx), ctx, out);
+/// Read Grok + Grok Bot history for this tick (cached by `(mtime, len, ino)` in `state`).
+pub fn read(ctx: &CollectContext, state: &mut HistoryState, out: &mut HistoryOutput) {
+    read_grok_cached(&grok_base_dir(ctx), ctx, state, out);
     let bot_dir = ctx.home.join(".config/Grok Bot/sand-client-persistence");
-    out.providers.grok_bot = read_grok_bot_from(&bot_dir, ctx.now);
+    if !bot_dir.exists() {
+        state.grok_bot = None;
+        out.providers.grok_bot = GrokBotState { present: false, ..Default::default() };
+        return;
+    }
+    let mut sigs: Vec<(String, FileSig)> = ls_names(&bot_dir)
+        .into_iter()
+        .take(MAX_COLLECTION_ITEMS)
+        .filter(|f| f.ends_with(".blob"))
+        .filter_map(|f| file_sig(&bot_dir.join(&f)).map(|s| (f, s)))
+        .collect();
+    sigs.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some(ref c) = state.grok_bot
+        && c.dir == bot_dir
+        && c.sigs == sigs
+        && ctx.now >= c.cached_now
+    {
+        out.providers.grok_bot = c.state.clone();
+        return;
+    }
+    let parsed = read_grok_bot_from(&bot_dir, ctx.now);
+    state.grok_bot = Some(CachedGrokBot {
+        dir: bot_dir,
+        sigs,
+        cached_now: ctx.now,
+        state: parsed.clone(),
+    });
+    out.providers.grok_bot = parsed;
 }
 
 #[cfg(test)]

@@ -345,6 +345,10 @@ pub fn attach_headless_activity(ctx: &CollectContext, sessions: &mut [AiSession]
     };
 
     let claude_base = claude_base_dir(ctx);
+    // P1-8: compare transcript freshness against fresh wall-clock `now` so a
+    // headless lane that wrote during the current tick (after `ctx.now`) is not
+    // misclassified as future/idle.
+    let stamp = infomarchy_core::now_ms().max(ctx.now);
     let mut cache = SESSION_MODELS.lock().unwrap_or_else(|e| e.into_inner());
     attach_headless_activity_with(
         sessions,
@@ -352,7 +356,7 @@ pub fn attach_headless_activity(ctx: &CollectContext, sessions: &mut [AiSession]
         &codex_rollouts,
         &mut cache,
         &ctx.home,
-        ctx.now,
+        stamp,
     );
     // Keep cache bounded
     if cache.len() > 256 {
@@ -644,5 +648,41 @@ mod tests {
         cache.insert(id1.into(), "gpt-6-codex".into());
         attach_headless_activity_with(&mut known, dir.path(), &rollouts, &mut cache, dir.path(), now + 2000);
         assert_eq!(known[0].model, "gpt-6-codex");
+    }
+
+    // P1-8: file modified after tick-start `ctx.now` still marks headless lane busy
+    #[test]
+    fn attach_headless_activity_uses_fresh_now_for_mid_tick_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = "/tmp/recon_mid_tick_lane";
+        let id = "cccccccc-1111-2222-3333-444444444444";
+        let slug = claude_project_slug(cwd);
+        let pdir = dir.path().join(".claude/projects").join(&slug);
+        std::fs::create_dir_all(&pdir).unwrap();
+        let real_now = infomarchy_core::now_ms();
+        // Tick started 2 seconds BEFORE the file was written
+        let tick_start = real_now - 2_000;
+        let iso = chrono::DateTime::from_timestamp_millis(real_now).unwrap().to_rfc3339();
+        std::fs::write(
+            pdir.join(format!("{id}.jsonl")),
+            serde_json::json!({"timestamp": iso, "message": {"model": "claude-opus-5-6"}}).to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        let ctx = CollectContext::for_home(dir.path().to_path_buf(), tick_start);
+        let mut sessions = vec![AiSession {
+            provider: "claude".into(),
+            cwd: cwd.into(),
+            started_at: tick_start,
+            session: id.into(),
+            session_ids: vec![id.into()],
+            headless: true,
+            resources: Some(SessionResources::default()),
+            ..Default::default()
+        }];
+        attach_headless_activity(&ctx, &mut sessions);
+        assert!(sessions[0].activity_at >= tick_start);
+        assert!(sessions[0].busy, "headless lane written mid-tick must remain busy");
     }
 }

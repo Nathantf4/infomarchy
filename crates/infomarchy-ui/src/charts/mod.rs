@@ -19,15 +19,82 @@ pub mod usage;
 
 use std::cell::RefCell;
 
-use iced::widget::{container, mouse_area, row, scrollable, space, text};
-use iced::{Alignment, Border, Color, Element, Length, Shadow, Theme};
+use iced::widget::canvas::{self, Geometry};
+use iced::widget::text::Wrapping;
+use iced::widget::{column, container, mouse_area, row, scrollable, space, text};
+use iced::{Alignment, Border, Color, Element, Length, Renderer, Shadow, Size, Theme};
 use infomarchy_core::machine::GpuRow;
 use infomarchy_core::redact::ui_string;
 use infomarchy_core::theme::{font, spacing, Rgba};
 use infomarchy_core::{ActionResult, MachineStats, OmarchyTheme};
 
 use crate::common::{color, Effect, ViewCtx};
-use crate::widgets::{card, elide_right, meter, MONO_BOLD};
+use crate::widgets::{card, elide_right, MONO, MONO_BOLD};
+
+/// Per-size `canvas::Cache` pool so multi-monitor rendering across differently
+/// sized outputs (e.g. DP-1 portrait, DP-3 landscape, DP-2 mini) never thrashes
+/// a single cache every frame. Bounded to `MAX_SIZE_CACHES` entries.
+#[derive(Debug, Default)]
+pub struct MultiSizeCache {
+    entries: RefCell<Vec<((u32, u32), canvas::Cache)>>,
+}
+
+const MAX_SIZE_CACHES: usize = 8;
+
+impl MultiSizeCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn draw<F>(&self, renderer: &Renderer, size: Size, draw_fn: F) -> Geometry
+    where
+        F: FnOnce(&mut canvas::Frame),
+    {
+        let key = (size.width.round().max(0.0) as u32, size.height.round().max(0.0) as u32);
+        let mut entries = self.entries.borrow_mut();
+        if let Some(pos) = entries.iter().position(|(k, _)| *k == key) {
+            return entries[pos].1.draw(renderer, size, draw_fn);
+        }
+        if entries.len() >= MAX_SIZE_CACHES {
+            entries.remove(0);
+        }
+        entries.push((key, canvas::Cache::new()));
+        entries
+            .last()
+            .expect("just pushed cache")
+            .1
+            .draw(renderer, size, draw_fn)
+    }
+
+    pub fn clear(&self) {
+        let entries = self.entries.borrow();
+        for (_, c) in entries.iter() {
+            c.clear();
+        }
+    }
+
+    #[cfg(test)]
+    fn insert_key_for_test(&self, w: u32, h: u32) {
+        let mut entries = self.entries.borrow_mut();
+        if entries.iter().any(|(k, _)| *k == (w, h)) {
+            return;
+        }
+        if entries.len() >= MAX_SIZE_CACHES {
+            entries.remove(0);
+        }
+        entries.push(((w, h), canvas::Cache::new()));
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.borrow().len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.borrow().is_empty()
+    }
+}
 
 thread_local! {
     /// Mirror of `State::repo.expanded_change` so the stateless `view_changes(ctx)`
@@ -371,8 +438,9 @@ pub fn resolved_gpus(m: &MachineStats) -> Vec<GpuRow> {
 
 // ---- shared mini widgets for charts -----------------------------------------
 
-/// Meter with monospace char-count elision so labels/values never overflow
-/// narrow 2-column grids (exact QML 55% / 70% cap behaviour).
+/// Meter with dynamic monospace elision + `Wrapping::None` so labels and
+/// values NEVER wrap onto a second line in narrow 2-column grids (MACHINE,
+/// UPSTAIRS, USAGE, NVTOP). Matches QML's single-line elide behaviour.
 pub fn elided_meter<'a, M: 'a>(
     theme: &OmarchyTheme,
     label: &str,
@@ -381,16 +449,49 @@ pub fn elided_meter<'a, M: 'a>(
     tone: Rgba,
     avail_width: f32,
 ) -> Element<'a, M> {
+    let s = theme.spacing_scale * theme.font_scale;
     let font_px = theme.font_px(font::BODY_SMALL);
-    let gap = (spacing::SM * theme.spacing_scale * theme.font_scale).round();
-    let w = avail_width.max(80.0);
-    let max_label = (w * 0.55).max(36.0);
-    let label_elided = elide_right(label, max_label, font_px);
-    let label_px = label_elided.chars().count() as f32 * font_px * crate::widgets::elide::ADVANCE_EM;
-    let remaining = (w - label_px - gap).max(w * 0.35);
-    let max_val = remaining.min(w * 0.72);
-    let val_elided = elide_right(value, max_val, font_px);
-    meter(theme, &label_elided, &val_elided, fraction, tone)
+    let gap = (spacing::SM * s).round();
+    let char_w = font_px * crate::widgets::elide::ADVANCE_EM;
+    let usable = (avail_width - 4.0).max(60.0);
+
+    let natural_lbl_w = label.chars().count() as f32 * char_w;
+    let natural_val_w = value.chars().count() as f32 * char_w;
+    let (lbl_elided, val_elided) = if natural_lbl_w + gap + natural_val_w <= usable {
+        (label.to_owned(), value.to_owned())
+    } else {
+        let lbl_cap = (usable * 0.36).max(44.0);
+        let lbl_budget = natural_lbl_w.min(lbl_cap);
+        let lbl = elide_right(label, lbl_budget, font_px);
+        let actual_lbl_w = lbl.chars().count() as f32 * char_w;
+        let val_budget = (usable - actual_lbl_w - gap).max(32.0);
+        let val = elide_right(value, val_budget, font_px);
+        (lbl, val)
+    };
+
+    let header = row![
+        text(lbl_elided)
+            .font(MONO)
+            .size(font_px)
+            .color(color(theme.text_dim()))
+            .wrapping(Wrapping::None),
+        space::horizontal(),
+        text(val_elided)
+            .font(MONO)
+            .size(font_px)
+            .color(color(theme.foreground))
+            .wrapping(Wrapping::None),
+    ]
+    .spacing(gap)
+    .width(Length::Fill);
+
+    column![
+        container(header).width(Length::Fill).clip(true),
+        mini_bar(theme, fraction, tone, 0.10),
+    ]
+    .spacing(spacing::XS * s)
+    .width(Length::Fill)
+    .into()
 }
 
 /// 1 px horizontal divider (`fg@0.10`).
@@ -633,29 +734,31 @@ mod tests {
         let theme = OmarchyTheme::default();
         let mut state = State::default();
 
-        for privacy in [false, true] {
-            let ctx = ViewCtx {
-                snapshot: &snap,
-                settings: &settings,
-                theme: &theme,
-                privacy,
-                keyboard_available: true,
-                now_ms: snap.ts,
-                anim: std::time::Instant::now(),
-                width: 1900.0,
-                project_filter: None,
-                selected_pid: None,
-            };
-            let _ = view_processes(&state, ctx);
-            let _ = view_usage(&state, ViewCtx { width: 520.0, ..ctx });
-            let _ = view_heatmap(&state, heatmap::Which::Activity, ctx);
-            let _ = view_heatmap(&state, heatmap::Which::Github, ctx);
-            let _ = view_heatmap(&state, heatmap::Which::Gitea, ctx);
-            let _ = view_machine(ViewCtx { width: 520.0, ..ctx });
-            let _ = view_upstairs(ViewCtx { width: 520.0, ..ctx });
-            let _ = view_changes_state(&state, ctx);
-            let _ = view_projects(ctx);
-            let _ = view_local_ai(&state, ViewCtx { width: 520.0, ..ctx });
+        for width in [1900.0_f32, 1000.0, 600.0] {
+            for privacy in [false, true] {
+                let ctx = ViewCtx {
+                    snapshot: &snap,
+                    settings: &settings,
+                    theme: &theme,
+                    privacy,
+                    keyboard_available: true,
+                    now_ms: snap.ts,
+                    anim: std::time::Instant::now(),
+                    width,
+                    project_filter: None,
+                    selected_pid: None,
+                };
+                let _ = view_processes(&state, ctx);
+                let _ = view_usage(&state, ViewCtx { width: 520.0_f32.min(width), ..ctx });
+                let _ = view_heatmap(&state, heatmap::Which::Activity, ctx);
+                let _ = view_heatmap(&state, heatmap::Which::Github, ctx);
+                let _ = view_heatmap(&state, heatmap::Which::Gitea, ctx);
+                let _ = view_machine(ViewCtx { width: 520.0_f32.min(width), ..ctx });
+                let _ = view_upstairs(ViewCtx { width: 520.0_f32.min(width), ..ctx });
+                let _ = view_changes_state(&state, ctx);
+                let _ = view_projects(ctx);
+                let _ = view_local_ai(&state, ViewCtx { width: 520.0_f32.min(width), ..ctx });
+            }
         }
 
         // State clear_heat_filters clears all 3 heatmaps cleanly.
@@ -666,5 +769,25 @@ mod tests {
         assert_eq!(state.activity_filter(), (None, None));
         assert_eq!(state.github.selected_series, None);
         assert_eq!(state.gitea.selected_cell, None);
+    }
+
+    #[test]
+    fn multi_size_cache_keys_distinct_monitors_and_bounds_entries() {
+        let cache = MultiSizeCache::new();
+        assert!(cache.is_empty());
+        // DP-1, DP-2, DP-3 distinct sizes
+        cache.insert_key_for_test(620, 91);
+        cache.insert_key_for_test(460, 91);
+        cache.insert_key_for_test(240, 91);
+        assert_eq!(cache.len(), 3);
+        // Re-hitting an existing size doesn't grow
+        cache.insert_key_for_test(620, 91);
+        assert_eq!(cache.len(), 3);
+        // Bounded to MAX_SIZE_CACHES even under continuous resizes
+        for w in 100..120 {
+            cache.insert_key_for_test(w, 91);
+        }
+        assert_eq!(cache.len(), MAX_SIZE_CACHES);
+        cache.clear();
     }
 }

@@ -14,14 +14,15 @@ use std::collections::BTreeMap;
 use chrono::{Datelike, Local, TimeZone, Timelike};
 use iced::alignment::{Horizontal, Vertical};
 use iced::mouse;
-use iced::widget::canvas::{self, Action, Cache, Event, Geometry, Path, Stroke, Text};
+use iced::widget::canvas::{self, Action, Event, Geometry, Path, Stroke, Text};
+use iced::widget::text::Wrapping;
 use iced::widget::{canvas as canvas_widget, column, container, mouse_area, row, space, text, Row};
 use iced::{Alignment, Border, Color, Element, Length, Pixels, Point, Rectangle, Renderer, Size, Theme};
 use infomarchy_core::heatmap::{ForgeHeatmap, HEATMAP_DAYS, HEATMAP_HOURS};
 use infomarchy_core::theme::{font, spacing, Rgba};
 use infomarchy_core::OmarchyTheme;
 
-use crate::charts::provider_label;
+use crate::charts::{provider_label, MultiSizeCache};
 use crate::common::{color, Effect, ViewCtx};
 use crate::widgets::{card, elide_right, MONO};
 
@@ -40,7 +41,7 @@ pub enum Which {
 
 #[derive(Debug, Default)]
 pub struct HeatUi {
-    pub cache: Cache,
+    pub cache: MultiSizeCache,
     pub hovered: Option<usize>,
     pub selected_cell: Option<usize>,
     pub selected_series: Option<String>,
@@ -340,7 +341,7 @@ pub fn forge_hint(which: Which, forge: &ForgeHeatmap, privacy: bool) -> String {
 }
 
 struct HeatGrid<'a> {
-    cache: &'a Cache,
+    cache: &'a MultiSizeCache,
     which: Which,
     theme: OmarchyTheme,
     cells: Vec<CellData>,
@@ -581,7 +582,6 @@ pub fn view<'a>(ui: &'a HeatUi, which: Which, ctx: ViewCtx<'a>) -> Element<'a, M
     let fs = t.font_scale;
     let cap_px = ctx.px(font::CAPTION);
     let sp_xs = ctx.sp(spacing::XS);
-    let sp_sm = ctx.sp(spacing::SM);
     let sp_md = ctx.sp(spacing::MD);
 
     let (title, hint, kinds, cells, days, start_ts, idle_status, hover_status, empty_text) =
@@ -727,9 +727,18 @@ pub fn view<'a>(ui: &'a HeatUi, which: Which, ctx: ViewCtx<'a>) -> Element<'a, M
         cap_px,
     };
 
-    // Legend row: kind chips + right-aligned status / clear
+    // Legend row: single compact line matching GITHUB/GITEA height (golden screenshot).
+    let card_inner_w = (ctx.width - ctx.sp(spacing::XL) * 2.0).max(160.0);
+    let char_w = cap_px * crate::widgets::elide::ADVANCE_EM;
+    let chip_pad_x = (spacing::XXS * fs).max(2.0);
+    let chip_pad_y = (spacing::XXS * fs).max(1.0);
+    let chip_gap = (spacing::SM * fs).max(3.0);
+    let swatch_sz = (7.0 * fs).round().max(6.0);
+
     let mut legend_chips: Vec<Element<'a, Msg>> = Vec::new();
-    for &k in kinds {
+    let mut chips_total_w = 0.0_f32;
+    for (idx, &k) in kinds.iter().enumerate() {
+        let lbl = kind_label(which, k);
         let selected = ui.selected_series.as_deref() == Some(k);
         let dimmed = ui.selected_series.is_some() && !selected;
         let alpha = if dimmed { 0.34 } else { 1.0 };
@@ -744,20 +753,32 @@ pub fn view<'a>(ui: &'a HeatUi, which: Which, ctx: ViewCtx<'a>) -> Element<'a, M
         };
         let radius = t.radius;
 
-        let swatch = container(space().width(8.0).height(8.0)).style(move |_t| container::Style {
-            background: Some(sw_col.into()),
-            border: Border { radius: 2.0.into(), ..Default::default() },
-            ..Default::default()
+        let chip_w = swatch_sz + sp_xs + lbl.chars().count() as f32 * char_w + chip_pad_x * 2.0;
+        if idx > 0 {
+            chips_total_w += chip_gap;
+        }
+        chips_total_w += chip_w;
+
+        let swatch = container(space().width(swatch_sz).height(swatch_sz)).style(move |_t| {
+            container::Style {
+                background: Some(sw_col.into()),
+                border: Border { radius: 2.0.into(), ..Default::default() },
+                ..Default::default()
+            }
         });
         let chip = container(
             row![
                 swatch,
-                text(kind_label(which, k)).font(MONO).size(cap_px).color(lbl_col),
+                text(lbl)
+                    .font(MONO)
+                    .size(cap_px)
+                    .color(lbl_col)
+                    .wrapping(Wrapping::None),
             ]
             .spacing(sp_xs)
             .align_y(Alignment::Center),
         )
-        .padding([sp_xs, sp_sm])
+        .padding([chip_pad_y, chip_pad_x])
         .style(move |_t| container::Style {
             background: bg.map(Into::into),
             border: Border {
@@ -776,40 +797,38 @@ pub fn view<'a>(ui: &'a HeatUi, which: Which, ctx: ViewCtx<'a>) -> Element<'a, M
         );
     }
 
-    let status_avail = (ctx.width * 0.40).clamp(110.0, 260.0);
-    let status_el: Element<'a, Msg> = {
-        let txt = text(elide_right(&status_text, status_avail, cap_px))
-            .font(MONO)
-            .size(cap_px)
-            .color(color(t.text_dim()))
-            .align_x(Horizontal::Right);
-        if filter_active && ui.hovered.is_none() {
-            mouse_area(txt)
-                .on_press(Msg::Clear)
-                .interaction(mouse::Interaction::Pointer)
-                .into()
-        } else {
-            txt.into()
-        }
-    };
-
-    let legend_row = row![
-        Row::with_children(legend_chips)
-            .spacing(sp_sm)
-            .wrap()
-            .vertical_spacing(sp_xs),
-        space::horizontal(),
-        status_el,
-    ]
-    .spacing(sp_md)
-    .align_y(Alignment::Center)
-    .width(Length::Fill);
+    let status_avail = (card_inner_w - chips_total_w - sp_md - 4.0).max(0.0);
+    let mut legend_row = Row::with_children(legend_chips)
+        .spacing(chip_gap)
+        .align_y(Alignment::Center);
+    if status_avail >= 36.0 {
+        let status_el: Element<'a, Msg> = {
+            let txt = text(elide_right(&status_text, status_avail, cap_px))
+                .font(MONO)
+                .size(cap_px)
+                .color(color(t.text_dim()))
+                .align_x(Horizontal::Right)
+                .wrapping(Wrapping::None);
+            if filter_active && ui.hovered.is_none() {
+                mouse_area(txt)
+                    .on_press(Msg::Clear)
+                    .interaction(mouse::Interaction::Pointer)
+                    .into()
+            } else {
+                txt.into()
+            }
+        };
+        legend_row = legend_row.push(space::horizontal()).push(status_el);
+    }
+    let legend_bar = container(legend_row.width(Length::Fill))
+        .width(Length::Fill)
+        .clip(true);
 
     let body = column![
         canvas_widget(grid)
             .width(Length::Fill)
             .height(Length::Fixed((7.0 * 13.0 * fs).round())),
-        legend_row,
+        legend_bar,
     ]
     .spacing(sp_md)
     .width(Length::Fill);

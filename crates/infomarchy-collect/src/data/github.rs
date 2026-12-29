@@ -134,8 +134,7 @@ pub fn github_repo_from_remote(value: &str) -> String {
         return String::new();
     }
     let path = if RE_GIT_SSH_GITHUB.is_match(raw) {
-        let idx = raw.find(':').unwrap_or(0);
-        raw[idx + 1..].to_owned()
+        raw.split_once(':').map(|(_, rest)| rest).unwrap_or("").to_owned()
     } else {
         let Ok(url) = reqwest::Url::parse(raw) else { return String::new() };
         if !url.host_str().is_some_and(|h| h.eq_ignore_ascii_case("github.com")) {
@@ -158,8 +157,9 @@ pub fn github_repo_from_remote(value: &str) -> String {
 }
 
 fn strip_git_suffix(s: &str) -> &str {
-    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".git") {
-        &s[..s.len() - 4]
+    let bytes = s.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".git") {
+        s.get(..bytes.len() - 4).unwrap_or(s)
     } else {
         s
     }
@@ -1219,6 +1219,11 @@ mod tests {
         assert_eq!(github_repo_from_remote("https://github.com.evil.example/owner/repo"), "");
         assert_eq!(github_repo_from_remote("https://github.com/owner/repo/extra"), "");
         assert_eq!(github_repo_from_remote("git@github.com:../etc"), "");
+        // P0-2: non-ASCII git remotes must never panic on UTF-8 boundaries
+        assert_eq!(github_repo_from_remote("git@github.com:o/réabc"), "");
+        assert_eq!(github_repo_from_remote("git@github.com:o/ré.git"), "");
+        assert_eq!(github_repo_from_remote("https://github.com/o/日本語"), "");
+        assert_eq!(github_repo_from_remote("git@github.com:o/é"), "");
 
         assert!(github_fetch_enabled(None));
         assert!(github_fetch_enabled(Some("0")));

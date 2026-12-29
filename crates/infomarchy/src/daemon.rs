@@ -179,6 +179,26 @@ fn cleanup_runtime(sock: &std::path::Path) {
     );
 }
 
+/// Run one collector tick inside an isolated task so a panic in any collector
+/// logs an error and resets `Engine` instead of killing the daemon.
+async fn run_isolated_tick<F, Fut>(
+    engine: Option<infomarchy_collect::Engine>,
+    tick: F,
+) -> (infomarchy_collect::Engine, Option<Snapshot>)
+where
+    F: FnOnce(infomarchy_collect::Engine) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = (infomarchy_collect::Engine, Snapshot)> + Send + 'static,
+{
+    let eng = engine.unwrap_or_default();
+    match tokio::spawn(async move { tick(eng).await }).await {
+        Ok((eng, snap)) => (eng, Some(snap)),
+        Err(e) => {
+            tracing::error!("collector tick failed (isolated, continuing): {e}");
+            (infomarchy_collect::Engine::new(), None)
+        }
+    }
+}
+
 /// Tick on the scheduler cadence; `Refresh` collects immediately.
 async fn collector_loop(
     tx: watch::Sender<Arc<Snapshot>>,
@@ -186,7 +206,7 @@ async fn collector_loop(
     mut demo: bool,
 ) {
     let store = infomarchy_actions::settings_store::SettingsStore::default();
-    let mut engine = infomarchy_collect::Engine::new();
+    let mut engine = Some(infomarchy_collect::Engine::new());
     let initial = store.load();
     let mut vis = Visibility {
         dashboard_visible: initial.dashboard_visible,
@@ -194,12 +214,21 @@ async fn collector_loop(
         alerts_enabled: initial.notifications_enabled,
     };
     loop {
-        let snap = if demo {
-            infomarchy_collect::data::demo::demo_snapshot(infomarchy_core::now_ms())
-        } else {
-            engine.tick_user(Arc::new(store.load())).await
-        };
-        let _ = tx.send(Arc::new(snap));
+        let settings = Arc::new(store.load());
+        let is_demo = demo;
+        let (next_engine, maybe_snap) = run_isolated_tick(engine.take(), move |mut eng| async move {
+            let snap = if is_demo {
+                infomarchy_collect::data::demo::demo_snapshot(infomarchy_core::now_ms())
+            } else {
+                eng.tick_user(settings).await
+            };
+            (eng, snap)
+        })
+        .await;
+        engine = Some(next_engine);
+        if let Some(snap) = maybe_snap {
+            let _ = tx.send(Arc::new(snap));
+        }
         let deadline = tick_interval(vis).map(|d| tokio::time::Instant::now() + d);
         loop {
             let sleep = async {
@@ -222,5 +251,25 @@ async fn collector_loop(
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn isolated_tick_survives_panic_and_continues() {
+        let (eng, first) = run_isolated_tick(None, |_eng| async move {
+            panic!("simulated bad collector input");
+        })
+        .await;
+        assert!(first.is_none(), "panicking tick must be caught");
+
+        let (_eng, second) = run_isolated_tick(Some(eng), |eng| async move {
+            (eng, Snapshot { ts: 1234, ..Default::default() })
+        })
+        .await;
+        assert_eq!(second.expect("subsequent tick succeeds").ts, 1234);
     }
 }

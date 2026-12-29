@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use indexmap::IndexMap;
 use infomarchy_core::redact::ui_string;
@@ -15,12 +16,30 @@ use serde_json::{Map, Value};
 use crate::context::CollectContext;
 use crate::data::heatmap;
 use crate::data::history::{
-    self, clean_session_id, is_real_dir, json_f64, ls_names, parse_iso_ms,
-    parse_json_bounded_depth, read_regular_file_limited, use_process_env,
+    self, clean_session_id, file_sig, is_real_dir, json_f64, ls_names, parse_iso_ms,
+    parse_json_bounded_depth, read_regular_file_limited, sqlite_sig, use_process_env, FileSig,
+    SqliteSig,
 };
 use crate::data::history::grok::grok_base_dir;
 use crate::data::history::opencode::{opencode_db_path, read_usage_rows, OpencodeUsageRow};
 use crate::data::pricing::{self, ModelRate};
+
+/// In-memory `(mtime, len, inode)` cache for usage files, OpenCode DB, and Grok
+/// session summaries so unchanged 3s ticks skip ~75 ms of redundant parsing/SQLite.
+#[derive(Default)]
+struct UsageCache {
+    files: HashMap<PathBuf, (FileSig, Value)>,
+    opencode_rows: HashMap<PathBuf, (SqliteSig, Vec<OpencodeUsageRow>)>,
+    grok_summaries: HashMap<PathBuf, (FileSig, Option<i64>, String)>,
+}
+
+static USAGE_CACHE: LazyLock<Mutex<UsageCache>> = LazyLock::new(|| Mutex::new(UsageCache::default()));
+
+/// Return the first key in `keys` present in `obj` with a non-null JSON value.
+fn first_non_null<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).filter(|v| !v.is_null()))
+}
 
 /// Higher than TS's 16-file alphabetical cutoff so active providers past `m`
 /// (e.g. `ollama`, `opencode`, `qwen`, `zai`) are never silently dropped, while
@@ -121,14 +140,10 @@ fn token_usage_of(v: &Value) -> TokenUsage {
 /// Normalize one rate-limit object (`normalizeUsageLimit`).
 pub fn normalize_usage_limit(limit: &Value, stamp: i64) -> Option<UsageLimit> {
     let obj = limit.as_object()?;
-    let label_raw = obj
-        .get("label")
-        .or_else(|| obj.get("title"))
+    let label_raw = first_non_null(obj, &["label", "title"])
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let title_raw = obj
-        .get("title")
-        .or_else(|| obj.get("label"))
+    let title_raw = first_non_null(obj, &["title", "label"])
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let label = ui_string(label_raw, 64);
@@ -154,10 +169,7 @@ pub fn align_daily_tokens(recent_days: Option<&Value>, day_keys: &[String]) -> V
             if !is_ymd(&date) {
                 continue;
             }
-            let val = obj
-                .get("messageCount")
-                .or_else(|| obj.get("tokens"))
-                .or_else(|| obj.get("totalTokens"));
+            let val = first_non_null(obj, &["messageCount", "tokens", "totalTokens"]);
             if let Some(n) = json_f64(val).filter(|&x| x >= 0.0) {
                 by_date.insert(date, n as u64);
             }
@@ -279,11 +291,8 @@ pub fn normalize_usage(
         for day in arr.iter().take(31) {
             if let Some(dobj) = day.as_object() {
                 let date = ui_string(dobj.get("date").and_then(|v| v.as_str()).unwrap_or(""), 32);
-                let message_count = count_u64(
-                    dobj.get("messageCount")
-                        .or_else(|| dobj.get("tokens"))
-                        .or_else(|| dobj.get("totalTokens")),
-                );
+                let message_count =
+                    count_u64(first_non_null(dobj, &["messageCount", "tokens", "totalTokens"]));
                 recent_days.push(RecentDay { date, message_count });
             } else {
                 recent_days.push(RecentDay {
@@ -398,35 +407,61 @@ pub fn grok_session_usage(base: &Path, today_start: i64) -> GrokSessionUsage {
             }
             scanned += 1;
             out.sessions += 1;
-            let Some(txt) = read_regular_file_limited(
-                &session_dir.join("summary.json"),
-                history::MAX_FILE_BYTES,
-                75,
-            ) else {
+            let summary_path = session_dir.join("summary.json");
+            let Some(sig) = file_sig(&summary_path) else {
                 continue;
             };
-            let Some(summary) =
-                parse_json_bounded_depth(&txt, history::MAX_JSON_NODES, history::MAX_JSON_DEPTH)
-            else {
-                continue;
+            let cached = {
+                let cache = USAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                cache
+                    .grok_summaries
+                    .get(&summary_path)
+                    .filter(|(s, _, _)| *s == sig)
+                    .map(|(_, active, model)| (*active, model.clone()))
             };
-            let active_str = summary
-                .get("last_active_at")
-                .or_else(|| summary.get("updated_at"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if let Some(active) = parse_iso_ms(&ui_string(active_str, 64))
-                && active >= today_start
+            let (active, model) = match cached {
+                Some(hit) => hit,
+                None => {
+                    let Some(txt) =
+                        read_regular_file_limited(&summary_path, history::MAX_FILE_BYTES, 75)
+                    else {
+                        continue;
+                    };
+                    let Some(summary) = parse_json_bounded_depth(
+                        &txt,
+                        history::MAX_JSON_NODES,
+                        history::MAX_JSON_DEPTH,
+                    ) else {
+                        continue;
+                    };
+                    let active_str = summary
+                        .as_object()
+                        .and_then(|o| first_non_null(o, &["last_active_at", "updated_at"]))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let parsed_active = parse_iso_ms(&ui_string(active_str, 64));
+                    let parsed_model = ui_string(
+                        summary
+                            .get("current_model_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
+                        64,
+                    );
+                    let mut cache = USAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                    if cache.grok_summaries.len() >= 512 {
+                        cache.grok_summaries.clear();
+                    }
+                    cache
+                        .grok_summaries
+                        .insert(summary_path, (sig, parsed_active, parsed_model.clone()));
+                    (parsed_active, parsed_model)
+                }
+            };
+            if let Some(ts) = active
+                && ts >= today_start
             {
                 out.today_sessions += 1;
             }
-            let model = ui_string(
-                summary
-                    .get("current_model_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(""),
-                64,
-            );
             if !model.is_empty()
                 && (out.model_sessions.contains_key(&model) || out.model_sessions.len() < 8)
             {
@@ -639,16 +674,38 @@ pub async fn collect_usage(
     files.sort();
 
     for f in files.into_iter().take(MAX_USAGE_FILES) {
-        let Some(text) = read_regular_file_limited(&usage_dir.join(&f), MAX_USAGE_FILE_BYTES, 75)
-        else {
+        let path = usage_dir.join(&f);
+        let Some(sig) = file_sig(&path) else {
             continue;
         };
-        let Some(j) = parse_json_bounded_depth(&text, 4000, 12) else {
-            continue;
+        let cached = {
+            let cache = USAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .files
+                .get(&path)
+                .filter(|(s, _)| *s == sig)
+                .map(|(_, v)| v.clone())
         };
-        if !j.is_object() {
-            continue;
-        }
+        let j = match cached {
+            Some(v) => v,
+            None => {
+                let Some(text) = read_regular_file_limited(&path, MAX_USAGE_FILE_BYTES, 75) else {
+                    continue;
+                };
+                let Some(parsed) = parse_json_bounded_depth(&text, 4000, 12) else {
+                    continue;
+                };
+                if !parsed.is_object() {
+                    continue;
+                }
+                let mut cache = USAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.files.len() >= 128 {
+                    cache.files.clear();
+                }
+                cache.files.insert(path, (sig, parsed.clone()));
+                parsed
+            }
+        };
         let stem = f.strip_suffix(".json").unwrap_or(&f);
         let key = ui_string(stem, 32);
         if !key.is_empty() {
@@ -667,11 +724,37 @@ pub async fn collect_usage(
     // Fallback for OpenCode if absent or empty unready placeholder (preserves Nathan's
     // live USAGE tab even though omarchy/agents/usage/opencode.json is ready=false).
     let need_opencode = out.get("opencode").is_none_or(is_empty_placeholder);
-    if need_opencode
-        && let Some(rows) = read_usage_rows(&opencode_db_path(ctx))
-        && let Some(raw_oc) = opencode_usage_from_rows(&rows, ctx.now)
-    {
-        out.insert("opencode".into(), normalize_usage(&raw_oc, &day_keys, ctx.now, table));
+    if need_opencode {
+        let db_path = opencode_db_path(ctx);
+        if let Some(sig) = sqlite_sig(&db_path) {
+            let cached_rows = {
+                let cache = USAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                cache
+                    .opencode_rows
+                    .get(&db_path)
+                    .filter(|(s, _)| *s == sig)
+                    .map(|(_, rows)| rows.clone())
+            };
+            let rows = match cached_rows {
+                Some(r) => Some(r),
+                None => {
+                    let loaded = read_usage_rows(&db_path);
+                    if let Some(ref r) = loaded {
+                        let mut cache = USAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                        if cache.opencode_rows.len() >= 16 {
+                            cache.opencode_rows.clear();
+                        }
+                        cache.opencode_rows.insert(db_path, (sig, r.clone()));
+                    }
+                    loaded
+                }
+            };
+            if let Some(rows) = rows
+                && let Some(raw_oc) = opencode_usage_from_rows(&rows, ctx.now)
+            {
+                out.insert("opencode".into(), normalize_usage(&raw_oc, &day_keys, ctx.now, table));
+            }
+        }
     }
 
     out
@@ -756,6 +839,24 @@ mod tests {
             align_daily_tokens(Some(&recent), &keys),
             vec![0, 0, 0, 0, 12, 0, 80146806]
         );
+
+        // P2: explicit null messageCount falls back to tokens / totalTokens
+        let with_nulls = serde_json::json!([
+            {"date": "2026-09-02", "messageCount": null, "tokens": 500},
+            {"date": "2026-09-03", "messageCount": null, "tokens": null, "totalTokens": 750}
+        ]);
+        assert_eq!(
+            align_daily_tokens(Some(&with_nulls), &keys),
+            vec![0, 500, 750, 0, 0, 0, 0]
+        );
+        let norm = normalize_usage(
+            &serde_json::json!({"name": "OpenCode", "recentDays": with_nulls}),
+            &keys,
+            1_788_500_000_000,
+            pricing::load_pricing(),
+        );
+        assert_eq!(norm.recent_days[0].message_count, 500);
+        assert_eq!(norm.recent_days[1].message_count, 750);
     }
 
     // I13, I14, I15 + forecast math (ai-ops 22–27)

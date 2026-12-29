@@ -1,14 +1,19 @@
 //! `dashboard.json` load/save shared with the QML plugin. **Frozen**
 //! (architect). Atomic 0600 write (temp + rename) via the same rules as
-//! `InfoSettings.persist()`; load via `DashboardSettings::from_json_lenient`.
+//! `InfoSettings.persist()`; load via `DashboardSettings::from_json_lenient`
+//! using `O_NOFOLLOW | O_NONBLOCK` and bounded read.
 
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use infomarchy_core::DashboardSettings;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Hard cap on `dashboard.json` size read from disk.
+const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct SettingsStore {
@@ -26,9 +31,9 @@ impl SettingsStore {
         Self { path: path.into() }
     }
 
-    /// Missing/invalid file → defaults (exactly like the QML).
+    /// Missing/invalid/symlink/oversized file → defaults (never panics or blocks).
     pub fn load(&self) -> DashboardSettings {
-        std::fs::read_to_string(&self.path)
+        read_regular_bounded(&self.path, MAX_SETTINGS_BYTES)
             .map(|t| DashboardSettings::from_json_lenient(&t))
             .unwrap_or_default()
     }
@@ -39,8 +44,22 @@ impl SettingsStore {
     }
 }
 
+fn read_regular_bounded(path: &Path, limit: u64) -> Option<String> {
+    let flags = nix::fcntl::OFlag::O_NOFOLLOW.bits() | nix::fcntl::OFlag::O_NONBLOCK.bits();
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+    f.take(limit.saturating_add(1)).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > limit {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = path.parent().unwrap_or(Path::new("."));
     if !dir.exists() {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
@@ -78,5 +97,16 @@ mod tests {
         store.save(&s).unwrap();
         assert_eq!(store.load(), s);
         assert!(std::fs::read_to_string(&store.path).unwrap().ends_with("}\n"));
+    }
+
+    #[test]
+    fn refuses_symlink_on_load() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real.json");
+        let link = d.path().join("dashboard.json");
+        std::fs::write(&real, r#"{"privacyMode":true}"#).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let loaded = SettingsStore::at(&link).load();
+        assert!(!loaded.privacy_mode, "symlink must not be followed");
     }
 }

@@ -576,6 +576,30 @@ pub fn grok_bot_line(value: &str) -> String {
     truncate_chars(&redact_credentials(flattened), 140)
 }
 
+/// JavaScript truthiness for untrusted JSON values (`!!v`).
+fn json_truthy(val: Option<&serde_json::Value>) -> bool {
+    match val {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n.as_f64().is_some_and(|x| x.is_finite() && x != 0.0),
+        Some(serde_json::Value::String(s)) => !s.is_empty(),
+        Some(serde_json::Value::Array(_) | serde_json::Value::Object(_)) => true,
+    }
+}
+
+/// Parse a JS-like numeric timestamp (`Number(v) || 0`), supporting integer, float, and numeric string values.
+fn json_timestamp_ms(val: Option<&serde_json::Value>) -> Option<i64> {
+    let num = match val? {
+        serde_json::Value::Number(n) => n.as_f64()?,
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    if !num.is_finite() || num == 0.0 || num < (i64::MIN as f64) || num > (i64::MAX as f64) {
+        return None;
+    }
+    Some(num.trunc() as i64)
+}
+
 /// Parse one Grok Bot roster row into a [`GrokBotEntry`].
 pub fn grok_bot_row(row: &serde_json::Value, now: i64) -> Option<GrokBotEntry> {
     let obj = row.as_object()?;
@@ -590,34 +614,30 @@ pub fn grok_bot_row(row: &serde_json::Value, now: i64) -> Option<GrokBotEntry> {
         .and_then(|v| v.as_str())
         .map(grok_bot_line)
         .unwrap_or_default();
-    let unread_count = obj.get("unreadCount").and_then(|v| v.as_i64()).unwrap_or(0);
-    let has_unread = obj.get("hasUnread").and_then(|v| v.as_bool()).unwrap_or(false);
+    let unread_count = obj
+        .get("unreadCount")
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite() && n.fract() == 0.0 && *n > 0.0 && *n <= (u64::MAX as f64))
+        .map(|n| n as u64)
+        .unwrap_or(0);
+    let has_unread = json_truthy(obj.get("hasUnread"));
     let unread = if unread_count > 0 {
-        unread_count as u64
+        unread_count
     } else if has_unread {
         1
     } else {
         0
     };
-    let awaiting = obj
-        .get("awaitingUserResponse")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let activity = obj
-        .get("lastActivityAt")
-        .and_then(|v| v.as_i64())
-        .filter(|&n| n != 0)
-        .or_else(|| obj.get("updatedAt").and_then(|v| v.as_i64()))
+    let awaiting = json_truthy(obj.get("awaitingUserResponse"));
+    let activity = json_timestamp_ms(obj.get("lastActivityAt"))
+        .or_else(|| json_timestamp_ms(obj.get("updatedAt")))
         .unwrap_or(0);
     let updated_at = if plausible_timestamp(activity, now) {
         activity
     } else {
         0
     };
-    let hidden = obj
-        .get("isHiddenFromSidebar")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let hidden = json_truthy(obj.get("isHiddenFromSidebar"));
     Some(GrokBotEntry {
         id: json_clean_session_id(obj.get("id")),
         name,
@@ -1150,6 +1170,53 @@ mod tests {
         assert_eq!(r2.updated_at, 0);
         let r3 = grok_bot_row(&serde_json::json!({"id": "x", "name": "Scout", "isHiddenFromSidebar": true}), now).unwrap();
         assert!(r3.hidden);
+
+        // Audit P2: truthy awaitingUserResponse/hasUnread/isHiddenFromSidebar + fractional float timestamps
+        let r_float = grok_bot_row(
+            &serde_json::json!({
+                "id": "14132727-3b9d-4f83-be58-8094b3f861ff",
+                "name": "Float Bot",
+                "awaitingUserResponse": 1,
+                "hasUnread": "yes",
+                "isHiddenFromSidebar": 0,
+                "lastActivityAt": 1_788_479_999_123.75
+            }),
+            now,
+        )
+        .unwrap();
+        assert!(r_float.awaiting);
+        assert_eq!(r_float.unread, 1);
+        assert!(!r_float.hidden);
+        assert_eq!(r_float.updated_at, 1_788_479_999_123);
+
+        let r_fallback = grok_bot_row(
+            &serde_json::json!({
+                "id": "x",
+                "name": "Fallback Bot",
+                "awaitingUserResponse": "waiting",
+                "lastActivityAt": 0.0,
+                "updatedAt": 1_788_479_900_000.5
+            }),
+            now,
+        )
+        .unwrap();
+        assert!(r_fallback.awaiting);
+        assert_eq!(r_fallback.updated_at, 1_788_479_900_000);
+
+        let r_falsy = grok_bot_row(
+            &serde_json::json!({
+                "id": "x",
+                "name": "Quiet Bot",
+                "awaitingUserResponse": "",
+                "hasUnread": 0,
+                "lastActivityAt": "1788479800000.25"
+            }),
+            now,
+        )
+        .unwrap();
+        assert!(!r_falsy.awaiting);
+        assert_eq!(r_falsy.unread, 0);
+        assert_eq!(r_falsy.updated_at, 1_788_479_800_000);
 
         // H4 + G8
         let app_res = SessionResources { cpu_pct: 4.0, rss: 900, processes: 12, gpu_memory: None };

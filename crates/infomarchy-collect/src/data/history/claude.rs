@@ -12,8 +12,8 @@ use crate::context::CollectContext;
 use crate::data::heatmap;
 
 use super::{
-    bump_and_count, json_f64, parse_json_bounded_depth, read_history_tail, use_process_env,
-    HistoryOutput, HistoryState, MAX_FILE_BYTES,
+    bump_and_count, file_sig, json_f64, parse_json_bounded_depth, read_history_tail,
+    use_process_env, CachedPrompt, HistoryOutput, HistoryState, MAX_FILE_BYTES,
 };
 
 pub fn claude_base_dir(ctx: &CollectContext) -> PathBuf {
@@ -26,15 +26,39 @@ pub fn claude_base_dir(ctx: &CollectContext) -> PathBuf {
     ctx.home.join(".claude")
 }
 
-/// Read Claude Code `history.jsonl` from `base` and fold into `out`.
-pub fn read_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput) {
-    let path = base.join("history.jsonl");
-    let Some(txt) = read_history_tail(&path, MAX_FILE_BYTES) else {
-        out.providers.claude = ProviderHistory { present: false, ..Default::default() };
-        return;
+fn replay_claude(
+    line_count: u64,
+    entries: &[CachedPrompt],
+    ctx: &CollectContext,
+    out: &mut HistoryOutput,
+) {
+    for e in entries {
+        bump_and_count(out, ctx.now, "claude", e.ts);
+        if heatmap::plausible_timestamp(e.ts, ctx.now) {
+            out.recent.push(RecentTask {
+                provider: "claude".into(),
+                ts: e.ts,
+                project: e.project.clone(),
+                text: e.text.clone(),
+                session: e.session.clone(),
+                activity_cell: -1,
+                live: false,
+                window: None,
+                pid: None,
+            });
+        }
+    }
+    out.providers.claude = ProviderHistory {
+        present: true,
+        prompts: Some(line_count),
+        ..Default::default()
     };
+}
 
+fn parse_claude_file(path: &Path, ctx: &CollectContext) -> Option<(u64, Vec<CachedPrompt>)> {
+    let txt = read_history_tail(path, MAX_FILE_BYTES)?;
     let mut line_count = 0_u64;
+    let mut entries = Vec::new();
     for line in txt.split('\n').filter(|l| !l.is_empty()) {
         line_count += 1;
         let Some(e) = parse_json_bounded_depth(line, 2048, 12) else {
@@ -47,35 +71,52 @@ pub fn read_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput) {
         if ts <= 0 {
             continue;
         }
-        bump_and_count(out, ctx.now, "claude", ts);
-        if heatmap::plausible_timestamp(ts, ctx.now) {
-            let project_raw = e.get("project").and_then(|v| v.as_str()).unwrap_or("");
-            let display = e.get("display").and_then(|v| v.as_str()).unwrap_or("");
-            let session = e.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
-            out.recent.push(RecentTask {
-                provider: "claude".into(),
-                ts,
-                project: ctx.tilde(project_raw),
-                text: safe_prompt(display),
-                session: session.to_owned(),
-                activity_cell: -1,
-                live: false,
-                window: None,
-                pid: None,
-            });
-        }
+        let project_raw = e.get("project").and_then(|v| v.as_str()).unwrap_or("");
+        let display = e.get("display").and_then(|v| v.as_str()).unwrap_or("");
+        let session = e.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+        entries.push(CachedPrompt {
+            ts,
+            project: ctx.tilde(project_raw),
+            text: safe_prompt(display),
+            session: session.to_owned(),
+        });
     }
-
-    out.providers.claude = ProviderHistory {
-        present: true,
-        prompts: Some(line_count),
-        ..Default::default()
-    };
+    Some((line_count, entries))
 }
 
-/// Read new history for this tick and fold it into `out`.
-pub fn read(ctx: &CollectContext, _state: &mut HistoryState, out: &mut HistoryOutput) {
-    read_from(&claude_base_dir(ctx), ctx, out);
+/// Read Claude Code `history.jsonl` from `base` and fold into `out`.
+pub fn read_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput) {
+    let path = base.join("history.jsonl");
+    let Some((line_count, entries)) = parse_claude_file(&path, ctx) else {
+        out.providers.claude = ProviderHistory { present: false, ..Default::default() };
+        return;
+    };
+    replay_claude(line_count, &entries, ctx, out);
+}
+
+/// Read new history for this tick (cached by `(mtime, len, ino)` in `state`).
+pub fn read(ctx: &CollectContext, state: &mut HistoryState, out: &mut HistoryOutput) {
+    let path = claude_base_dir(ctx).join("history.jsonl");
+    let Some(sig) = file_sig(&path) else {
+        state.claude = None;
+        out.providers.claude = ProviderHistory { present: false, ..Default::default() };
+        return;
+    };
+    if let Some((ref p, ref home, s, line_count, ref entries)) = state.claude
+        && p == &path
+        && home == &ctx.home
+        && s == sig
+    {
+        replay_claude(line_count, entries, ctx, out);
+        return;
+    }
+    let Some((line_count, entries)) = parse_claude_file(&path, ctx) else {
+        state.claude = None;
+        out.providers.claude = ProviderHistory { present: false, ..Default::default() };
+        return;
+    };
+    replay_claude(line_count, &entries, ctx, out);
+    state.claude = Some((path, ctx.home.clone(), sig, line_count, entries));
 }
 
 #[cfg(test)]
@@ -118,5 +159,33 @@ mod tests {
         assert_eq!(out.recent[0].project, "~/Work/app");
         assert!(out.recent[0].text.contains("sk-ant-[redacted]"));
         assert!(out.recent[0].activity_cell >= 0);
+
+        // P1-4: second tick hits cache; appending a line invalidates via FileSig
+        let out_cached = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(out_cached.providers.claude.prompts, Some(2));
+        assert_eq!(out_cached.recent.len(), 1);
+
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(claude_dir.join("history.jsonl"))
+            .unwrap();
+        use std::io::Write;
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "timestamp": now - 10_000,
+                "display": "second prompt",
+                "project": proj.to_string_lossy(),
+                "sessionId": "cccccccc-bbbb-cccc-dddd-eeeeeeeeeeee"
+            })
+        )
+        .unwrap();
+        drop(f);
+
+        let out_updated = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(out_updated.providers.claude.prompts, Some(3));
+        assert_eq!(out_updated.recent.len(), 2);
+        assert_eq!(out_updated.recent[0].text, "second prompt");
     }
 }

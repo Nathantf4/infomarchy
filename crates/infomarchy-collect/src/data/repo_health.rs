@@ -21,7 +21,6 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use crate::context::CollectContext;
-use crate::data::gitea::sha256_hex;
 use crate::data::github::{github_repo_from_remote, which_in_path};
 
 pub const MAX_REPO_CWDS: usize = 24;
@@ -393,7 +392,7 @@ async fn repo_state_live(
 
     let commit_hash = commit.as_ref().map(|c| c.hash.as_str()).unwrap_or("");
     let fp_payload = serde_json::json!([commit_hash, status_out, diff_out, stamps]).to_string();
-    let fingerprint = sha256_hex(fp_payload.as_bytes())[..16].to_owned();
+    let fingerprint = bun_hash(fp_payload.as_bytes()).to_string();
 
     let changes = if state.is_some() || commit.is_some() {
         let test_files = files.iter().filter(|f| RE_TEST_FILE.is_match(f)).count() as u32;
@@ -622,8 +621,86 @@ pub fn project_health(sessions: &[AiSession]) -> Vec<RepoHealth> {
             _ => 9,
         }
     };
-    rows.sort_by(|a, b| rank(&a.status).cmp(&rank(&b.status)).then_with(|| a.project.cmp(&b.project)));
+    rows.sort_by(|a, b| {
+        rank(&a.status)
+            .cmp(&rank(&b.status))
+            .then_with(|| a.project.to_lowercase().cmp(&b.project.to_lowercase()))
+            .then_with(|| a.project.cmp(&b.project))
+    });
     rows
+}
+
+/// Bit-exact `Bun.hash(str)` (wyhash final4, 64-bit, seed 0) so existing
+/// `seenChanges` fingerprints in `dashboard.json` remain valid across TS/Rust.
+pub fn bun_hash(data: &[u8]) -> u64 {
+    const SECRET: [u64; 4] = [
+        0xa076_1d64_78bd_642f,
+        0xe703_7ed1_a0b4_28db,
+        0x8ebc_6af0_9c88_c6e3,
+        0x5899_65cc_7537_4cc3,
+    ];
+    #[inline]
+    fn wymum(a: u64, b: u64) -> (u64, u64) {
+        let r = u128::from(a) * u128::from(b);
+        (r as u64, (r >> 64) as u64)
+    }
+    #[inline]
+    fn wymix(a: u64, b: u64) -> u64 {
+        let (lo, hi) = wymum(a, b);
+        lo ^ hi
+    }
+    #[inline]
+    fn wyr8(b: &[u8], i: usize) -> u64 {
+        u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
+    }
+    #[inline]
+    fn wyr4(b: &[u8], i: usize) -> u64 {
+        u64::from(u32::from_le_bytes(b[i..i + 4].try_into().unwrap()))
+    }
+    #[inline]
+    fn wyr3(b: &[u8], i: usize, k: usize) -> u64 {
+        (u64::from(b[i]) << 16) | (u64::from(b[i + (k >> 1)]) << 8) | u64::from(b[i + k - 1])
+    }
+
+    let mut seed = wymix(SECRET[0], SECRET[1]);
+    let n = data.len();
+    let (a, b): (u64, u64) = if n <= 16 {
+        if n >= 4 {
+            let off = (n >> 3) << 2;
+            (
+                (wyr4(data, 0) << 32) | wyr4(data, off),
+                (wyr4(data, n - 4) << 32) | wyr4(data, n - 4 - off),
+            )
+        } else if n > 0 {
+            (wyr3(data, 0, n), 0)
+        } else {
+            (0, 0)
+        }
+    } else {
+        let mut i = n;
+        let mut p = 0usize;
+        if i > 48 {
+            let mut see1 = seed;
+            let mut see2 = seed;
+            while i > 48 {
+                seed = wymix(wyr8(data, p) ^ SECRET[1], wyr8(data, p + 8) ^ seed);
+                see1 = wymix(wyr8(data, p + 16) ^ SECRET[2], wyr8(data, p + 24) ^ see1);
+                see2 = wymix(wyr8(data, p + 32) ^ SECRET[3], wyr8(data, p + 40) ^ see2);
+                p += 48;
+                i -= 48;
+            }
+            seed ^= see1 ^ see2;
+        }
+        while i > 16 {
+            seed = wymix(wyr8(data, p) ^ SECRET[1], wyr8(data, p + 8) ^ seed);
+            p += 16;
+            i -= 16;
+        }
+        (wyr8(data, n - 16), wyr8(data, n - 8))
+    };
+
+    let (lo, hi) = wymum(a ^ SECRET[1], b ^ seed);
+    wymix(lo ^ SECRET[0] ^ (n as u64), hi ^ SECRET[1])
 }
 
 /// Exact port of `workspaceGroups(sessions)` from `ai-ops.ts`.
@@ -844,6 +921,40 @@ mod tests {
         assert!((proj - 0.416666).abs() < 0.001);
         let too_early = Utc.timestamp_millis_opt(stamp + (4.99 * 3_600_000.0) as i64).unwrap().to_rfc3339();
         assert!(limit_forecast("SESSION", 0.1, &too_early, stamp).is_none());
+
+        // Case-insensitive project sort (alpha before Zeta, matching localeCompare)
+        let ci_sorted = project_health(&[
+            AiSession { repo_root: "/w/Zeta".into(), cwd: "/w/Zeta".into(), project: "Zeta".into(), git: Some(GitState { branch: "main".into(), ..Default::default() }), ..Default::default() },
+            AiSession { repo_root: "/w/alpha".into(), cwd: "/w/alpha".into(), project: "alpha".into(), git: Some(GitState { branch: "main".into(), ..Default::default() }), ..Default::default() },
+        ]);
+        assert_eq!(ci_sorted.iter().map(|p| p.project.as_str()).collect::<Vec<_>>(), vec!["alpha", "Zeta"]);
+
+        // Bit-exact Bun.hash (wyhash final4 seed 0) across all length buckets (0..500 bytes)
+        let bun_vectors: &[(&[u8], u64)] = &[
+            (b"", 290_873_116_282_709_081),
+            (b"a", 2_941_419_223_392_617_777),
+            (b"ab", 13_590_985_366_118_106_092),
+            (b"abc", 190_542_993_387_777_138),
+            (b"abcd", 5_251_164_938_674_970_899),
+            (b"12345678", 5_277_784_449_735_718_889),
+            (b"hello world", 7_389_666_205_914_310_003),
+            (b"0123456789abcde", 7_196_060_742_672_976_699),
+            (b"0123456789abcdef", 14_052_610_914_415_071_785),
+            (b"0123456789abcdef0", 18_191_082_444_834_498_672),
+        ];
+        for &(input, expected) in bun_vectors {
+            assert_eq!(bun_hash(input), expected, "mismatch for len {}", input.len());
+        }
+        assert_eq!(bun_hash("a".repeat(31).as_bytes()), 10_656_165_372_735_136_516);
+        assert_eq!(bun_hash("a".repeat(32).as_bytes()), 7_510_607_307_604_005_658);
+        assert_eq!(bun_hash("a".repeat(47).as_bytes()), 615_084_899_510_035_416);
+        assert_eq!(bun_hash("a".repeat(48).as_bytes()), 5_785_681_276_327_430_202);
+        assert_eq!(bun_hash("a".repeat(49).as_bytes()), 9_848_643_853_843_152_978);
+        assert_eq!(bun_hash("b".repeat(64).as_bytes()), 245_451_150_832_254_699);
+        assert_eq!(bun_hash("c".repeat(100).as_bytes()), 4_322_278_280_272_681_395);
+        assert_eq!(bun_hash("d".repeat(500).as_bytes()), 14_371_768_713_952_673_561);
+        let fp_json = serde_json::json!(["abcdef0123456789", "# branch.head main\n", "1\t0\tfoo.rs\n", [1_700_000_000_000i64]]).to_string();
+        assert_eq!(bun_hash(fp_json.as_bytes()), 12_526_585_168_609_705_550);
     }
 
     #[tokio::test]

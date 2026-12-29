@@ -52,6 +52,7 @@ impl State {
 
     /// Close the topmost modal; returns false if none was open.
     pub fn close_top_modal(&mut self) -> bool {
+        self.swarm.clear_hover();
         if self.recent.drawer.take().is_some() {
             return true;
         }

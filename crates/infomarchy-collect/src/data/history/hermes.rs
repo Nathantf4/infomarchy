@@ -15,7 +15,8 @@ use crate::context::CollectContext;
 use crate::data::heatmap;
 
 use super::{
-    bump_and_count, clean_session_id, is_real_file, use_process_env, HistoryOutput, HistoryState,
+    bump_and_count, clean_session_id, is_real_file, sqlite_sig, use_process_env, CachedPrompt,
+    CachedSqliteHistory, HistoryOutput, HistoryState,
 };
 
 pub fn hermes_base_dir(ctx: &CollectContext) -> PathBuf {
@@ -40,16 +41,121 @@ pub fn hermes_timestamp_ms(n: f64) -> i64 {
     }
 }
 
-/// Read Hermes SQLite `state.db` from `base` and fold into `out`.
+fn replay_hermes(cached: &CachedSqliteHistory, ctx: &CollectContext, out: &mut HistoryOutput) {
+    for &ts in &cached.count_timestamps {
+        bump_and_count(out, ctx.now, "hermes", ts);
+    }
+    for row in &cached.recent {
+        if heatmap::plausible_timestamp(row.ts, ctx.now) {
+            out.recent.push(RecentTask {
+                provider: "hermes".into(),
+                ts: row.ts,
+                project: row.project.clone(),
+                text: row.text.clone(),
+                session: row.session.clone(),
+                activity_cell: -1,
+                live: false,
+                window: None,
+                pid: None,
+            });
+        }
+    }
+    out.providers.hermes = ProviderHistory {
+        present: true,
+        prompts: Some(cached.prompts),
+        sessions: Some(cached.sessions),
+        ..Default::default()
+    };
+}
+
+fn query_hermes_db(
+    path: &Path,
+    ctx: &CollectContext,
+) -> Option<(Vec<i64>, Vec<CachedPrompt>, u64, u64)> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let db = Connection::open_with_flags(path, flags).ok()?;
+    let _ = db.busy_timeout(Duration::from_millis(250));
+
+    let mut count_timestamps = Vec::new();
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT m.timestamp AS timestamp FROM messages m
+           JOIN sessions s ON s.id = m.session_id
+          WHERE m.role = 'user' AND ifnull(m.active, 1) = 1 AND m.timestamp IS NOT NULL
+            AND ifnull(s.archived, 0) = 0 AND ifnull(s.hidden, 0) = 0
+            AND ifnull(s.source, '') NOT IN ('cron')
+          ORDER BY m.id DESC LIMIT 4000",
+    ) && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            let Ok(raw) = row.get::<_, f64>(0) else {
+                continue;
+            };
+            let ts = hermes_timestamp_ms(raw);
+            if ts > 0 {
+                count_timestamps.push(ts);
+            }
+        }
+    }
+
+    let mut prompts = 0_u64;
+    let mut session_ids = HashSet::new();
+    let mut recent = Vec::new();
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT m.timestamp AS ts, substr(m.content, 1, 280) AS text,
+                s.id AS session, s.cwd AS project
+           FROM messages m
+           JOIN sessions s ON s.id = m.session_id
+          WHERE m.role = 'user' AND ifnull(m.active, 1) = 1
+            AND ifnull(s.archived, 0) = 0 AND ifnull(s.hidden, 0) = 0
+            AND ifnull(s.source, '') NOT IN ('cron')
+          ORDER BY m.id DESC
+          LIMIT 2000",
+    ) && let Ok(mut rows) = stmt.query([])
+    {
+        // P1-6: skip individual undecodable rows instead of aborting the loop.
+        while let Ok(Some(row)) = rows.next() {
+            let Ok(raw_ts) = row.get::<_, f64>(0) else {
+                continue;
+            };
+            let Ok(raw_text_opt) = row.get::<_, Option<String>>(1) else {
+                continue;
+            };
+            let Ok(raw_session_opt) = row.get::<_, Option<String>>(2) else {
+                continue;
+            };
+            let Ok(raw_project_opt) = row.get::<_, Option<String>>(3) else {
+                continue;
+            };
+            let ts = hermes_timestamp_ms(raw_ts);
+            let session = clean_session_id(raw_session_opt.as_deref().unwrap_or(""));
+            let text = safe_prompt(raw_text_opt.as_deref().unwrap_or(""));
+            if ts <= 0 || text.is_empty() {
+                continue;
+            }
+            prompts += 1;
+            if !session.is_empty() {
+                session_ids.insert(session.clone());
+            }
+            recent.push(CachedPrompt {
+                ts,
+                project: ctx.tilde(raw_project_opt.as_deref().unwrap_or("")),
+                text,
+                session,
+            });
+        }
+    }
+
+    Some((count_timestamps, recent, prompts, session_ids.len() as u64))
+}
+
+/// Read Hermes SQLite `state.db` from `base` and fold into `out` (uncached).
 pub fn read_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput) {
     let path = base.join("state.db");
     if !is_real_file(&path) {
         out.providers.hermes = ProviderHistory { present: false, ..Default::default() };
         return;
     }
-
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(db) = Connection::open_with_flags(&path, flags) else {
+    let Some((count_timestamps, recent, prompts, sessions)) = query_hermes_db(&path, ctx) else {
         out.providers.hermes = ProviderHistory {
             present: true,
             prompts: Some(0),
@@ -58,88 +164,57 @@ pub fn read_from(base: &Path, ctx: &CollectContext, out: &mut HistoryOutput) {
         };
         return;
     };
-    let _ = db.busy_timeout(Duration::from_millis(250));
-
-    let res: rusqlite::Result<(u64, u64)> = (|| {
-        {
-            let mut stmt = db.prepare(
-                "SELECT m.timestamp AS timestamp FROM messages m
-                   JOIN sessions s ON s.id = m.session_id
-                  WHERE m.role = 'user' AND ifnull(m.active, 1) = 1 AND m.timestamp IS NOT NULL
-                    AND ifnull(s.archived, 0) = 0 AND ifnull(s.hidden, 0) = 0
-                    AND ifnull(s.source, '') NOT IN ('cron')
-                  ORDER BY m.id DESC LIMIT 4000",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let raw: f64 = row.get(0).unwrap_or(0.0);
-                let ts = hermes_timestamp_ms(raw);
-                if ts > 0 {
-                    bump_and_count(out, ctx.now, "hermes", ts);
-                }
-            }
-        }
-
-        let mut prompts = 0_u64;
-        let mut session_ids = HashSet::new();
-        {
-            let mut stmt = db.prepare(
-                "SELECT m.timestamp AS ts, substr(m.content, 1, 280) AS text,
-                        s.id AS session, s.cwd AS project
-                   FROM messages m
-                   JOIN sessions s ON s.id = m.session_id
-                  WHERE m.role = 'user' AND ifnull(m.active, 1) = 1
-                    AND ifnull(s.archived, 0) = 0 AND ifnull(s.hidden, 0) = 0
-                    AND ifnull(s.source, '') NOT IN ('cron')
-                  ORDER BY m.id DESC
-                  LIMIT 2000",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let raw_ts: f64 = row.get(0).unwrap_or(0.0);
-                let ts = hermes_timestamp_ms(raw_ts);
-                let raw_text: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
-                let raw_session: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
-                let raw_project: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
-                let session = clean_session_id(&raw_session);
-                let text = safe_prompt(&raw_text);
-                if ts <= 0 || text.is_empty() {
-                    continue;
-                }
-                prompts += 1;
-                if !session.is_empty() {
-                    session_ids.insert(session.clone());
-                }
-                if heatmap::plausible_timestamp(ts, ctx.now) {
-                    out.recent.push(RecentTask {
-                        provider: "hermes".into(),
-                        ts,
-                        project: ctx.tilde(&raw_project),
-                        text,
-                        session,
-                        activity_cell: -1,
-                        live: false,
-                        window: None,
-                        pid: None,
-                    });
-                }
-            }
-        }
-        Ok((prompts, session_ids.len() as u64))
-    })();
-
-    let (prompts, sessions) = res.unwrap_or((0, 0));
-    out.providers.hermes = ProviderHistory {
-        present: true,
-        prompts: Some(prompts),
-        sessions: Some(sessions),
-        ..Default::default()
+    let tmp = CachedSqliteHistory {
+        path,
+        sig: match sqlite_sig(&base.join("state.db")) {
+            Some(s) => s,
+            None => return,
+        },
+        start7: 0,
+        count_timestamps,
+        recent,
+        prompts,
+        sessions,
     };
+    replay_hermes(&tmp, ctx, out);
 }
 
-/// Read Hermes history for this tick.
-pub fn read(ctx: &CollectContext, _state: &mut HistoryState, out: &mut HistoryOutput) {
-    read_from(&hermes_base_dir(ctx), ctx, out);
+/// Read Hermes history for this tick (cached by DB + WAL `(mtime, len, ino)` in `state`).
+pub fn read(ctx: &CollectContext, state: &mut HistoryState, out: &mut HistoryOutput) {
+    let path = hermes_base_dir(ctx).join("state.db");
+    let Some(sig) = sqlite_sig(&path) else {
+        state.hermes = None;
+        out.providers.hermes = ProviderHistory { present: false, ..Default::default() };
+        return;
+    };
+    if let Some(ref cached) = state.hermes
+        && cached.path == path
+        && cached.sig == sig
+    {
+        replay_hermes(cached, ctx, out);
+        return;
+    }
+    let Some((count_timestamps, recent, prompts, sessions)) = query_hermes_db(&path, ctx) else {
+        state.hermes = None;
+        out.providers.hermes = ProviderHistory {
+            present: true,
+            prompts: Some(0),
+            sessions: Some(0),
+            ..Default::default()
+        };
+        return;
+    };
+    let entry = CachedSqliteHistory {
+        path,
+        sig,
+        start7: 0,
+        count_timestamps,
+        recent,
+        prompts,
+        sessions,
+    };
+    replay_hermes(&entry, ctx, out);
+    state.hermes = Some(entry);
 }
 
 #[cfg(test)]
@@ -208,5 +283,51 @@ mod tests {
         assert_eq!(out.recent[0].text, "second prompt");
         assert_eq!(out.recent[1].text, "first prompt");
         assert_eq!(out.recent[0].project, "/tmp/proj");
+    }
+
+    // P1-6 & P1-4: undecodable BLOB row is skipped without hiding remaining prompts; cache works
+    #[test]
+    fn hermes_skips_undecodable_blob_row_and_caches_unchanged_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_788_500_000_000_i64;
+        let ctx = CollectContext::for_home(dir.path().to_path_buf(), now);
+        let hdir = dir.path().join(".hermes");
+        std::fs::create_dir_all(&hdir).unwrap();
+        let db = Connection::open(hdir.join("state.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE sessions (id TEXT, source TEXT, title TEXT, cwd TEXT, last_activity_at REAL, archived INT, hidden INT);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content BLOB, timestamp REAL, active INT);",
+        )
+        .unwrap();
+        let t1 = (now - 120_000) as f64 / 1000.0;
+        let t2 = (now - 60_000) as f64 / 1000.0;
+        db.execute(
+            "INSERT INTO sessions VALUES ('hermes_sess_0001', 'cli', 's1', '/tmp/proj', ?1, 0, 0)",
+            rusqlite::params![t2],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages VALUES (1, 'hermes_sess_0001', 'user', 'good prompt', ?1, 1)",
+            rusqlite::params![t1],
+        )
+        .unwrap();
+        // Newest row (ordered first by m.id DESC) has raw BLOB content -> would abort loop if `?` used
+        db.execute(
+            "INSERT INTO messages VALUES (2, 'hermes_sess_0001', 'user', X'deadbeef', ?1, 1)",
+            rusqlite::params![t2],
+        )
+        .unwrap();
+        drop(db);
+
+        let mut state = HistoryState::default();
+        let out = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(out.recent.len(), 1);
+        assert_eq!(out.recent[0].text, "good prompt");
+        assert!(state.hermes.is_some());
+
+        // Second tick hits cache cleanly
+        let out2 = super::super::collect_history(&ctx, &mut state);
+        assert_eq!(out2.recent.len(), 1);
+        assert_eq!(out2.recent[0].text, "good prompt");
     }
 }

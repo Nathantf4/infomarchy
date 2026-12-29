@@ -13,12 +13,12 @@ pub mod opencode;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use infomarchy_core::heatmap::ActivityHeatmap;
-use infomarchy_core::providers::{ProviderCount, ProvidersState};
+use infomarchy_core::providers::{CodexThread, GrokBotState, ProviderCount, ProvidersState};
 use infomarchy_core::session::{AiSession, WindowRef};
 use infomarchy_core::RecentTask;
 use nix::fcntl::OFlag;
@@ -45,12 +45,148 @@ pub struct HistoryOutput {
     pub codex_rollouts: HashMap<String, codex::CodexRollout>,
 }
 
-/// Persistent incremental-read state (file offsets, mtimes, sqlite cursors).
+/// File identity `(mtime_sec, mtime_nsec, len, ino)` for zero-parse caching on unchanged ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct FileSig {
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub len: u64,
+    pub ino: u64,
+}
+
+/// SQLite identity combining the main `.db` file and its `-wal` sidecar (if any),
+/// so WAL-mode writes always invalidate the cache even when `.db` mtime is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct SqliteSig {
+    pub db: FileSig,
+    pub wal: Option<FileSig>,
+}
+
+/// Cached parsed prompt record (already redacted via `safe_prompt`).
+#[derive(Debug, Clone)]
+pub(crate) struct CachedPrompt {
+    pub ts: i64,
+    pub project: String,
+    pub text: String,
+    pub session: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedSqliteHistory {
+    pub path: PathBuf,
+    pub sig: SqliteSig,
+    pub start7: i64,
+    pub count_timestamps: Vec<i64>,
+    pub recent: Vec<CachedPrompt>,
+    pub prompts: u64,
+    pub sessions: u64,
+}
+
+/// Cached parsed `(ts, session, safe_text)` row (used by codex/grok prompt caches).
+#[derive(Debug, Clone)]
+pub(crate) struct CachedRawRow {
+    pub ts: i64,
+    pub session: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedCodexRollout {
+    pub sig: FileSig,
+    pub rollout: Option<(String, codex::CodexRollout)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedCodexHist {
+    pub path: PathBuf,
+    pub sig: FileSig,
+    pub prompts: u64,
+    pub rows: Vec<CachedRawRow>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedCodexIndex {
+    pub path: PathBuf,
+    pub sig: FileSig,
+    pub threads: Vec<CodexThread>,
+    pub thread_count: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedGrokFile {
+    pub sig: FileSig,
+    pub rows: Vec<CachedRawRow>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedGrokBot {
+    pub dir: PathBuf,
+    pub sigs: Vec<(String, FileSig)>,
+    pub cached_now: i64,
+    pub state: GrokBotState,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedPiFile {
+    pub sig: FileSig,
+    pub cwd: String,
+    pub session: String,
+    pub rows: Vec<(i64, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedKimiFile {
+    pub sig: FileSig,
+    pub rows: Vec<(i64, Option<String>)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedCursorFile {
+    pub sig: FileSig,
+    pub rows: Vec<(i64, String)>,
+}
+
+/// Persistent incremental-read state (file offsets, mtimes, sqlite cursors,
+/// and per-file `(mtime, len, inode)` caches).
 #[derive(Debug, Default)]
 pub struct HistoryState {
     pub offsets: HashMap<PathBuf, (u64, u64)>,
     /// Cached OpenCode lifetime totals keyed by `"<size>:<mtimeMs>"`.
     pub opencode_totals: Option<(String, u64, u64)>,
+    pub(crate) claude: Option<(PathBuf, PathBuf, FileSig, u64, Vec<CachedPrompt>)>,
+    pub(crate) codex_rollouts: HashMap<PathBuf, CachedCodexRollout>,
+    pub(crate) codex_hist: Option<CachedCodexHist>,
+    pub(crate) codex_index: Option<CachedCodexIndex>,
+    pub(crate) grok_prompts: HashMap<PathBuf, CachedGrokFile>,
+    pub(crate) grok_bot: Option<CachedGrokBot>,
+    pub(crate) hermes: Option<CachedSqliteHistory>,
+    pub(crate) opencode: Option<CachedSqliteHistory>,
+    pub(crate) pi_files: HashMap<PathBuf, CachedPiFile>,
+    pub(crate) kimi_files: HashMap<PathBuf, CachedKimiFile>,
+    pub(crate) cursor_files: HashMap<PathBuf, CachedCursorFile>,
+}
+
+/// Signature of a real regular file (returns `None` for missing files, symlinks, or dirs).
+pub(crate) fn file_sig(path: &Path) -> Option<FileSig> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    Some(FileSig {
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        len: meta.len(),
+        ino: meta.ino(),
+    })
+}
+
+/// Signature of a SQLite database file + its `-wal` sidecar (if present).
+pub(crate) fn sqlite_sig(db_path: &Path) -> Option<SqliteSig> {
+    let db = file_sig(db_path)?;
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal = file_sig(Path::new(&wal_os));
+    Some(SqliteSig { db, wal })
 }
 
 /// True when process environment overrides (e.g. `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,

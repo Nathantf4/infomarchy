@@ -30,12 +30,41 @@ use crate::common::{color, Effect, ViewCtx};
 use crate::widgets::elide::{elide_right, ADVANCE_EM};
 use crate::widgets::{card, MONO, MONO_BOLD};
 
+/// Identifies which element in a swarm panel triggered hover detail so exit
+/// events from one sibling never clobber a newly hovered sibling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoverSource {
+    Member(String),
+    Post(u64),
+}
+
+/// Scope of a hover-exit event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoverClear {
+    /// Clear only if the currently active hover source matches exactly.
+    Exact(HoverSource),
+    /// Clear only if the currently active hover source is any post (fired when
+    /// the pointer leaves the persistent posts container).
+    AnyPost,
+    /// Clear any hover detail for this swarm panel (fired when leaving the panel).
+    Panel,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct SwarmUi {
     /// Kept for API compatibility with initial stub.
     pub expanded: Option<String>,
     /// `(swarm_id, detail_text)` shown in place of that panel's post feed while hovering.
     pub hovered_detail: Option<(String, String)>,
+    /// Source that owns `hovered_detail` (prevents stale/sibling exits from clobbering).
+    pub hovered_source: Option<(String, HoverSource)>,
+}
+
+impl SwarmUi {
+    pub fn clear_hover(&mut self) {
+        self.hovered_detail = None;
+        self.hovered_source = None;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +72,8 @@ pub enum Msg {
     Focus { swarm_id: String },
     Inspect { swarm_id: String },
     HoverDetail { swarm_id: String, detail: Option<String> },
+    EnterHover { swarm_id: String, source: HoverSource, detail: String },
+    ClearHover { swarm_id: String, clear: HoverClear },
     FocusOtherSession { pid: i32, provider: String, session: String },
     InspectOtherSession { pid: i32, provider: String, session: String },
 }
@@ -56,11 +87,39 @@ pub fn update(
     match msg {
         Msg::HoverDetail { swarm_id, detail } => {
             match detail {
-                Some(text) => ui.hovered_detail = Some((swarm_id, text)),
+                Some(text) => {
+                    ui.hovered_detail = Some((swarm_id, text));
+                    ui.hovered_source = None;
+                }
                 None => {
                     if ui.hovered_detail.as_ref().is_some_and(|(id, _)| id == &swarm_id) {
-                        ui.hovered_detail = None;
+                        ui.clear_hover();
                     }
+                }
+            }
+            Effect::None
+        }
+        Msg::EnterHover { swarm_id, source, detail } => {
+            ui.hovered_detail = Some((swarm_id.clone(), detail));
+            ui.hovered_source = Some((swarm_id, source));
+            Effect::None
+        }
+        Msg::ClearHover { swarm_id, clear } => {
+            let matches_swarm = ui.hovered_detail.as_ref().is_some_and(|(id, _)| id == &swarm_id);
+            if matches_swarm {
+                let should_clear = match clear {
+                    HoverClear::Panel => true,
+                    HoverClear::AnyPost => matches!(
+                        ui.hovered_source.as_ref(),
+                        Some((id, HoverSource::Post(_))) if id == &swarm_id
+                    ),
+                    HoverClear::Exact(src) => ui
+                        .hovered_source
+                        .as_ref()
+                        .is_some_and(|(id, s)| id == &swarm_id && s == &src),
+                };
+                if should_clear {
+                    ui.clear_hover();
                 }
             }
             Effect::None
@@ -155,6 +214,55 @@ pub fn swarm_glyph(m: &SwarmMember) -> &'static str {
         MemberState::Done => "✓",
         MemberState::Error => "✕",
     }
+}
+
+/// Font size for the state glyph so `◐` (U+25D0, which draws ~30% smaller than
+/// `●` U+25CF in JetBrainsMono Nerd Font) renders visually matched to `●`.
+pub fn swarm_glyph_size(m: &SwarmMember, base_px: f32) -> f32 {
+    if !m.stale && m.state == MemberState::Review {
+        (base_px * 1.45).round()
+    } else {
+        base_px
+    }
+}
+
+/// Fit swarm panel title and right-aligned counts into `panel_w` on a single
+/// line so counts never wrap onto the goal line on narrow/portrait outputs.
+pub fn fit_header_texts(
+    title: &str,
+    counts: &str,
+    stalled: bool,
+    panel_w: f32,
+    f22: f32,
+    f15: f32,
+    md: f32,
+) -> (String, String) {
+    let stalled_w = if stalled { "STALLED".len() as f32 * f15 * ADVANCE_EM + md } else { 0.0 };
+    let avail = (panel_w - stalled_w - md).max(40.0);
+    let counts_w = counts.chars().count() as f32 * f15 * ADVANCE_EM;
+    let min_title_w = (panel_w * 0.34).min(180.0 * (f15 / 15.0).max(0.5)).max(48.0);
+    if avail - counts_w >= min_title_w {
+        let title_w = (avail - counts_w - f22 * ADVANCE_EM * 0.5).max(40.0);
+        (elide_right(title, title_w, f22), counts.to_owned())
+    } else {
+        let title_w = (avail * 0.42).max(40.0);
+        let counts_budget = (avail - title_w - md).max(32.0);
+        (elide_right(title, title_w, f22), elide_right(counts, counts_budget, f15))
+    }
+}
+
+/// Stable height for the posts pane so swapping between the post feed and
+/// hover detail never shrinks the container out from under the cursor.
+pub fn posts_pane_height(
+    single: bool,
+    feed_rows: usize,
+    used_roster_h: f32,
+    lh22: f32,
+    showing_detail: bool,
+) -> f32 {
+    let min_rows = if feed_rows > 0 || showing_detail { feed_rows.max(3) } else { 0 };
+    let feed_h = (min_rows as f32) * lh22;
+    if single { used_roster_h.max(feed_h) } else { feed_h }
 }
 
 pub fn swarm_state_color(m: &SwarmMember, theme: &OmarchyTheme) -> Rgba {
@@ -523,16 +631,17 @@ fn view_panel<'a>(
     let panel_gap = ctx.sp(spacing::LG) * 2.0;
 
     // Header row: title (f22 bold fg) + optional STALLED (f15 bold red) + counts (f15 dim)
-    let counts_str = swarm_counts_text(swarm, ctx.now_ms);
-    let counts_w = counts_str.chars().count() as f32 * f15 * ADVANCE_EM;
-    let stalled_w = if swarm.stalled { "STALLED".len() as f32 * f15 * ADVANCE_EM + md } else { 0.0 };
-    let title_w = (panel_w - counts_w - stalled_w - md).max(60.0);
-    let title_str = elide_right(&swarm.title, title_w, f22);
+    // Both title and counts are fitted + non-wrapping + clipped to `lh32` so
+    // counts never wrap onto the goal line on portrait displays (DP-1 1440px).
+    let counts_raw = swarm_counts_text(swarm, ctx.now_ms);
+    let (title_str, counts_str) =
+        fit_header_texts(&swarm.title, &counts_raw, swarm.stalled, panel_w, f22, f15, md);
 
-    let mut header = row![
+    let mut header_row = row![
         text(title_str)
             .font(MONO_BOLD)
             .size(f22)
+            .wrapping(text::Wrapping::None)
             .color(color(ctx.theme.foreground)),
         space::horizontal(),
     ]
@@ -540,15 +649,39 @@ fn view_panel<'a>(
     .align_y(Alignment::Center)
     .height(Length::Fixed(lh32));
     if swarm.stalled {
-        header = header.push(text("STALLED").font(MONO_BOLD).size(f15).color(color(ctx.theme.red)));
+        header_row = header_row.push(
+            text("STALLED")
+                .font(MONO_BOLD)
+                .size(f15)
+                .wrapping(text::Wrapping::None)
+                .color(color(ctx.theme.red)),
+        );
     }
-    header = header.push(text(counts_str).font(MONO).size(f15).color(color(ctx.theme.text_dim())));
+    header_row = header_row.push(
+        text(counts_str)
+            .font(MONO)
+            .size(f15)
+            .wrapping(text::Wrapping::None)
+            .color(color(ctx.theme.text_dim())),
+    );
+    let header = container(header_row)
+        .width(Length::Fixed(panel_w))
+        .height(Length::Fixed(lh32))
+        .clip(true);
 
     // Goal subtitle line (f15 dim, blanked under privacy)
     let goal_shown = elide_right(&swarm_text(&swarm.goal, ctx.privacy), panel_w, f15);
-    let goal_el = container(text(goal_shown).font(MONO).size(f15).color(color(ctx.theme.text_dim())))
-        .height(Length::Fixed(lh22))
-        .align_y(Alignment::Center);
+    let goal_el = container(
+        text(goal_shown)
+            .font(MONO)
+            .size(f15)
+            .wrapping(text::Wrapping::None)
+            .color(color(ctx.theme.text_dim())),
+    )
+    .width(Length::Fixed(panel_w))
+    .height(Length::Fixed(lh22))
+    .align_y(Alignment::Center)
+    .clip(true);
 
     // Budget for roster rows (capped around 30% of 1440p desk ≈ 410px body)
     let roster_w = if single { (panel_w * 0.58).floor() } else { panel_w };
@@ -625,33 +758,74 @@ fn view_panel<'a>(
                 let now_shown = elide_right(&now_raw, col_now, f18);
                 let age_shown = m.active_at.map_or_else(String::new, |t| format_ago(t, ctx.now_ms));
 
-                let m_row = row![
-                    container(text(swarm_glyph(m)).font(MONO).size(f18).color(color(glyph_col)))
-                        .width(Length::Fixed(col_glyph)),
-                    container(text(name_shown).font(MONO_BOLD).size(f18).color(color(name_col)))
+                let glyph_px = swarm_glyph_size(m, f18);
+                let m_row = container(
+                    row![
+                        container(
+                            text(swarm_glyph(m))
+                                .font(MONO)
+                                .size(glyph_px)
+                                .wrapping(text::Wrapping::None)
+                                .color(color(glyph_col)),
+                        )
+                        .width(Length::Fixed(col_glyph))
+                        .height(Length::Fixed(lh28))
+                        .align_y(Alignment::Center),
+                        container(
+                            text(name_shown)
+                                .font(MONO_BOLD)
+                                .size(f18)
+                                .wrapping(text::Wrapping::None)
+                                .color(color(name_col)),
+                        )
                         .width(Length::Fixed(col_name)),
-                    container(text(task_shown).font(MONO).size(f18).color(color(task_col)))
+                        container(
+                            text(task_shown)
+                                .font(MONO)
+                                .size(f18)
+                                .wrapping(text::Wrapping::None)
+                                .color(color(task_col)),
+                        )
                         .width(Length::Fixed(col_task)),
-                    container(text(now_shown).font(MONO).size(f18).color(color(now_col)))
+                        container(
+                            text(now_shown)
+                                .font(MONO)
+                                .size(f18)
+                                .wrapping(text::Wrapping::None)
+                                .color(color(now_col)),
+                        )
                         .width(Length::Fill),
-                    container(
-                        text(age_shown)
-                            .font(MONO)
-                            .size(f15)
-                            .color(color(age_col))
-                            .align_x(iced::alignment::Horizontal::Right),
-                    )
-                    .width(Length::Fixed(col_age))
-                    .align_x(Alignment::End),
-                ]
+                        container(
+                            text(age_shown)
+                                .font(MONO)
+                                .size(f15)
+                                .wrapping(text::Wrapping::None)
+                                .color(color(age_col))
+                                .align_x(iced::alignment::Horizontal::Right),
+                        )
+                        .width(Length::Fixed(col_age))
+                        .align_x(Alignment::End),
+                    ]
+                    .height(Length::Fixed(lh28))
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fixed(roster_w))
                 .height(Length::Fixed(lh28))
-                .align_y(Alignment::Center);
+                .clip(true);
 
                 let detail = member_hover_detail(m, ctx.privacy);
                 let sid = swarm.id.clone();
+                let src = HoverSource::Member(m.name.clone());
                 let interactive_row = mouse_area(m_row)
-                    .on_enter(Msg::HoverDetail { swarm_id: sid.clone(), detail: Some(detail) })
-                    .on_exit(Msg::HoverDetail { swarm_id: sid.clone(), detail: None })
+                    .on_enter(Msg::EnterHover {
+                        swarm_id: sid.clone(),
+                        source: src.clone(),
+                        detail,
+                    })
+                    .on_exit(Msg::ClearHover {
+                        swarm_id: sid.clone(),
+                        clear: HoverClear::Exact(src),
+                    })
                     .on_press(Msg::Focus { swarm_id: sid.clone() })
                     .on_right_press(Msg::Inspect { swarm_id: sid });
                 roster_col = roster_col.push(interactive_row);
@@ -668,7 +842,10 @@ fn view_panel<'a>(
         );
     }
 
-    // Posts pane (or hovered detail text)
+    // Posts pane (or hovered detail text).
+    // Wrapped in a persistent outer `mouse_area` with a stable fixed height so
+    // swapping the inner feed to the detail view never drops `on_exit` or
+    // shrinks the container out from under the cursor.
     let used_roster_h = layout.rows.len() as f32 * lh28 + if idle_str.is_empty() { 0.0 } else { lh22 };
     let posts_avail_h = if single {
         (cap_body_h - roster_top).max(6.0 * lh22)
@@ -676,22 +853,20 @@ fn view_panel<'a>(
         (cap_body_h - roster_top - used_roster_h - sm).max(3.0 * lh22)
     };
     let max_posts = ((posts_avail_h / lh22).floor() as usize).clamp(3, 12);
+    let feed_rows = swarm.posts.len().min(max_posts);
 
     let hovered_for_this = ui
         .hovered_detail
         .as_ref()
         .and_then(|(id, detail)| (id == &swarm.id).then_some(detail.as_str()));
+    let posts_h = posts_pane_height(single, feed_rows, used_roster_h, lh22, hovered_for_this.is_some());
 
-    let posts_pane: Element<'a, Msg> = if let Some(detail) = hovered_for_this {
-        container(
-            text(detail.to_owned())
-                .font(MONO)
-                .size(f15)
-                .color(color(ctx.theme.foreground)),
-        )
-        .width(Length::Fixed(posts_w))
-        .clip(true)
-        .into()
+    let posts_inner: Element<'a, Msg> = if let Some(detail) = hovered_for_this {
+        text(detail.to_owned())
+            .font(MONO)
+            .size(f15)
+            .color(color(ctx.theme.foreground))
+            .into()
     } else {
         let mut pcol = column![].spacing(0.0).width(Length::Fixed(posts_w));
         for p in swarm.posts.iter().take(max_posts) {
@@ -731,38 +906,72 @@ fn view_panel<'a>(
             let msg_shown = elide_right(&swarm_text(&p.text, ctx.privacy), msg_w, f15);
 
             let mut prow = row![
-                text(meta).font(MONO).size(f15).color(color(ctx.theme.text_faint())),
-                text(who_shown).font(MONO_BOLD).size(f15).color(color(who_col)),
+                text(meta).font(MONO).size(f15).wrapping(text::Wrapping::None).color(color(ctx.theme.text_faint())),
+                text(who_shown).font(MONO_BOLD).size(f15).wrapping(text::Wrapping::None).color(color(who_col)),
             ]
             .spacing(sm)
             .height(Length::Fixed(lh22))
             .align_y(Alignment::Center);
             if !to_shown.is_empty() {
-                prow = prow.push(text(to_shown).font(MONO).size(f15).color(color(ctx.theme.text_dim())));
+                prow = prow.push(
+                    text(to_shown)
+                        .font(MONO)
+                        .size(f15)
+                        .wrapping(text::Wrapping::None)
+                        .color(color(ctx.theme.text_dim())),
+                );
             }
             if !tag_str.is_empty() {
                 prow = prow.push(
-                    text(tag_str).font(MONO).size(f15).color(color(swarm_tag_color(&p.tag, ctx.theme))),
+                    text(tag_str)
+                        .font(MONO)
+                        .size(f15)
+                        .wrapping(text::Wrapping::None)
+                        .color(color(swarm_tag_color(&p.tag, ctx.theme))),
                 );
             }
             if !msg_shown.is_empty() {
-                prow = prow.push(text(msg_shown).font(MONO).size(f15).color(color(ctx.theme.text_dim())));
+                prow = prow.push(
+                    text(msg_shown)
+                        .font(MONO)
+                        .size(f15)
+                        .wrapping(text::Wrapping::None)
+                        .color(color(ctx.theme.text_dim())),
+                );
             }
 
             let detail = post_hover_detail(p, ctx.privacy);
             let sid = swarm.id.clone();
-            let post_el = mouse_area(prow)
-                .on_enter(Msg::HoverDetail { swarm_id: sid.clone(), detail: Some(detail) })
-                .on_exit(Msg::HoverDetail { swarm_id: sid.clone(), detail: None })
-                .on_press(Msg::Focus { swarm_id: sid.clone() })
-                .on_right_press(Msg::Inspect { swarm_id: sid });
+            let post_el = mouse_area(
+                container(prow)
+                    .width(Length::Fixed(posts_w))
+                    .height(Length::Fixed(lh22))
+                    .clip(true),
+            )
+            .on_enter(Msg::EnterHover {
+                swarm_id: sid.clone(),
+                source: HoverSource::Post(p.seq),
+                detail,
+            })
+            .on_press(Msg::Focus { swarm_id: sid.clone() })
+            .on_right_press(Msg::Inspect { swarm_id: sid });
             pcol = pcol.push(post_el);
         }
         pcol.into()
     };
 
-    let shown_posts = if hovered_for_this.is_some() { 3 } else { swarm.posts.len().min(max_posts) };
-    let posts_h = (shown_posts as f32 * lh22).max(if single { used_roster_h } else { 0.0 });
+    let posts_sid = swarm.id.clone();
+    let posts_pane: Element<'a, Msg> = mouse_area(
+        container(posts_inner)
+            .width(Length::Fixed(posts_w))
+            .height(Length::Fixed(posts_h))
+            .clip(true),
+    )
+    .on_exit(Msg::ClearHover { swarm_id: posts_sid.clone(), clear: HoverClear::AnyPost })
+    .on_press(Msg::Focus { swarm_id: posts_sid.clone() })
+    .on_right_press(Msg::Inspect { swarm_id: posts_sid })
+    .into();
+
     let est_panel_h = if single {
         roster_top + used_roster_h.max(posts_h)
     } else {
@@ -786,7 +995,8 @@ fn view_panel<'a>(
     let sid = swarm.id.clone();
     let mut area = mouse_area(container(panel).width(Length::Fixed(panel_w)).clip(true))
         .on_press(Msg::Focus { swarm_id: sid.clone() })
-        .on_right_press(Msg::Inspect { swarm_id: sid });
+        .on_right_press(Msg::Inspect { swarm_id: sid.clone() })
+        .on_exit(Msg::ClearHover { swarm_id: sid, clear: HoverClear::Panel });
     if has_session {
         area = area.interaction(mouse::Interaction::Pointer);
     }
@@ -971,5 +1181,293 @@ mod tests {
         assert_eq!(ui.hovered_detail, Some(("sw-1".into(), "detail".into())));
         update(&mut ui, &mut inspector, Msg::HoverDetail { swarm_id: "sw-1".into(), detail: None }, &ctx);
         assert!(ui.hovered_detail.is_none());
+    }
+
+    #[test]
+    fn post_hover_restores_feed_on_posts_exit_and_never_clobbers_member_jump() {
+        use std::time::Instant;
+        use infomarchy_core::{DashboardSettings, Snapshot};
+
+        let snap = Snapshot::default();
+        let settings = DashboardSettings::default();
+        let theme = OmarchyTheme::default();
+        let ctx = ViewCtx {
+            snapshot: &snap,
+            settings: &settings,
+            theme: &theme,
+            privacy: false,
+            keyboard_available: true,
+            now_ms: 1000,
+            anim: Instant::now(),
+            width: 1900.0,
+            project_filter: None,
+            selected_pid: None,
+        };
+        let mut ui = SwarmUi::default();
+        let mut inspector = InspectorUi::default();
+
+        // 1. Hovering a post activates post detail; leaving the persistent posts
+        //    container fires ClearHover(AnyPost) and restores the feed cleanly.
+        update(
+            &mut ui,
+            &mut inspector,
+            Msg::EnterHover {
+                swarm_id: "sw-1".into(),
+                source: HoverSource::Post(48),
+                detail: "#48 coordinator".into(),
+            },
+            &ctx,
+        );
+        assert_eq!(ui.hovered_detail.as_ref().map(|(_, d)| d.as_str()), Some("#48 coordinator"));
+        update(
+            &mut ui,
+            &mut inspector,
+            Msg::ClearHover { swarm_id: "sw-1".into(), clear: HoverClear::AnyPost },
+            &ctx,
+        );
+        assert!(ui.hovered_detail.is_none(), "leaving posts container must clear post hover");
+
+        // 2. Jumping directly from a post to a roster member (member enter runs
+        //    before posts exit in sibling order) must NOT clobber the member detail.
+        update(
+            &mut ui,
+            &mut inspector,
+            Msg::EnterHover {
+                swarm_id: "sw-1".into(),
+                source: HoverSource::Post(48),
+                detail: "#48 post".into(),
+            },
+            &ctx,
+        );
+        update(
+            &mut ui,
+            &mut inspector,
+            Msg::EnterHover {
+                swarm_id: "sw-1".into(),
+                source: HoverSource::Member("ui-cards".into()),
+                detail: "ui-cards detail".into(),
+            },
+            &ctx,
+        );
+        update(
+            &mut ui,
+            &mut inspector,
+            Msg::ClearHover { swarm_id: "sw-1".into(), clear: HoverClear::AnyPost },
+            &ctx,
+        );
+        assert_eq!(
+            ui.hovered_detail.as_ref().map(|(_, d)| d.as_str()),
+            Some("ui-cards detail"),
+            "posts exit must not clobber newly hovered member"
+        );
+
+        // 3. Stale member A exit does not clobber member B; panel exit clears all.
+        update(
+            &mut ui,
+            &mut inspector,
+            Msg::EnterHover {
+                swarm_id: "sw-1".into(),
+                source: HoverSource::Member("actions".into()),
+                detail: "actions detail".into(),
+            },
+            &ctx,
+        );
+        update(
+            &mut ui,
+            &mut inspector,
+            Msg::ClearHover {
+                swarm_id: "sw-1".into(),
+                clear: HoverClear::Exact(HoverSource::Member("ui-cards".into())),
+            },
+            &ctx,
+        );
+        assert_eq!(ui.hovered_detail.as_ref().map(|(_, d)| d.as_str()), Some("actions detail"));
+        update(
+            &mut ui,
+            &mut inspector,
+            Msg::ClearHover { swarm_id: "sw-1".into(), clear: HoverClear::Panel },
+            &ctx,
+        );
+        assert!(ui.hovered_detail.is_none());
+
+        // 4. Posts pane height is invariant when switching from feed to detail
+        //    so the box never shrinks out from under the pointer.
+        assert_eq!(
+            posts_pane_height(false, 4, 200.0, 22.0, false),
+            posts_pane_height(false, 4, 200.0, 22.0, true)
+        );
+    }
+
+    #[test]
+    fn header_texts_fit_single_line_on_portrait_and_review_glyph_scales_up() {
+        // Portrait DP-1 (1440px -> panel_w ~475px): title + counts must fit inside panel_w
+        let counts = "20/27 done · 5 working · 2 review · last post 1m";
+        let (t, c) = fit_header_texts("Gemini + Colab Blitz Wave 2: r982-r987", counts, false, 475.0, 22.0, 15.0, 6.0);
+        let used = t.chars().count() as f32 * 22.0 * ADVANCE_EM
+            + 6.0
+            + c.chars().count() as f32 * 15.0 * ADVANCE_EM;
+        assert!(used <= 475.0, "header width {used} exceeded portrait panel_w 475.0: title={t:?} counts={c:?}");
+
+        // Wide 2560px desk (panel_w ~950px): full counts preserved without elision
+        let (_, c_wide) = fit_header_texts("Rewrite Infomarchy dashboard in Rust", counts, false, 950.0, 22.0, 15.0, 6.0);
+        assert_eq!(c_wide, counts);
+
+        // Review glyph ◐ scales up to balance visual weight with ●
+        let working = member("a", "worker", MemberState::Working, "");
+        let review = member("b", "worker", MemberState::Review, "");
+        let mut stale_rev = member("c", "worker", MemberState::Review, "");
+        stale_rev.stale = true;
+        assert_eq!(swarm_glyph_size(&working, 18.0), 18.0);
+        assert!(swarm_glyph_size(&review, 18.0) > 18.0);
+        assert_eq!(swarm_glyph_size(&stale_rev, 18.0), 18.0);
+    }
+
+    #[test]
+    fn real_iced_widget_tree_post_hover_enter_and_exit_restores_feed() {
+        use std::time::Instant;
+        use iced::advanced::clipboard;
+        use iced::advanced::layout::{Layout, Limits};
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::Tree;
+        use iced::advanced::Shell;
+        use iced::{Event, Pixels, Point, Rectangle, Size};
+        use infomarchy_core::swarm::SwarmCounts;
+        use infomarchy_core::{DashboardSettings, Snapshot};
+
+        let renderer: iced::Renderer = futures::executor::block_on(
+            <iced::Renderer as Headless>::new(MONO, Pixels(12.0), Some("tiny-skia")),
+        )
+        .expect("tiny-skia headless renderer");
+
+        let now = 1_700_000_000_000i64;
+        let mut snap = Snapshot { ts: now, ..Default::default() };
+        snap.ai.swarms.live.push(Swarm {
+            id: "sw-1".into(),
+            title: "Rewrite Infomarchy".into(),
+            goal: "Standalone rewrite".into(),
+            counts: SwarmCounts { tasks: 4, done: 1, working: 2, review: 1, ..Default::default() },
+            last_activity_at: Some(now - 5_000),
+            members: vec![
+                member("coordinator", "coordinator", MemberState::Waiting, ""),
+                member("ui-cards", "worker", MemberState::Working, ""),
+            ],
+            posts: vec![
+                SwarmPost { seq: 48, ts: Some(now - 5_000), agent: "coordinator".into(), to: "ui-cards".into(), tag: "ready".into(), text: "Fix post hover".into() },
+                SwarmPost { seq: 47, ts: Some(now - 10_000), agent: "ui-cards".into(), to: "coordinator".into(), tag: "done".into(), text: "Built cards".into() },
+                SwarmPost { seq: 46, ts: Some(now - 20_000), agent: "architect".into(), to: "all".into(), tag: "done".into(), text: "Committed".into() },
+            ],
+            ..Default::default()
+        });
+        snap.ai.swarms.live.push(Swarm { id: "sw-2".into(), ..snap.ai.swarms.live[0].clone() });
+
+        let settings = DashboardSettings::default();
+        let theme = OmarchyTheme::default();
+        let ctx = ViewCtx {
+            snapshot: &snap,
+            settings: &settings,
+            theme: &theme,
+            privacy: false,
+            keyboard_available: true,
+            now_ms: now,
+            anim: Instant::now(),
+            width: 1920.0,
+            project_filter: None,
+            selected_pid: None,
+        };
+        let viewport = Rectangle::with_size(Size::new(1920.0, 600.0));
+        let limits = Limits::new(Size::ZERO, viewport.size());
+        let mut clipboard = clipboard::Null;
+        let mut ui = SwarmUi::default();
+        let mut inspector = InspectorUi::default();
+
+        // Build initial widget tree and locate a point over post #48 in panel 1.
+        let mut tree = Tree::empty();
+        let mut entered_post = false;
+        let mut post_pos = Point::ORIGIN;
+        let mut enter_msgs = Vec::new();
+        {
+            let mut el = view(&ui, ctx);
+            tree.diff(&el);
+            let node = el.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            for y in (120..320).step_by(8) {
+                let pos = Point::new(120.0, y as f32);
+                let mut msgs = Vec::new();
+                let mut shell = Shell::new(&mut msgs);
+                el.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Mouse(mouse::Event::CursorMoved { position: pos }),
+                    Layout::new(&node),
+                    mouse::Cursor::Available(pos),
+                    &renderer,
+                    &mut clipboard,
+                    &mut shell,
+                    &viewport,
+                );
+                for m in msgs {
+                    if matches!(m, Msg::EnterHover { source: HoverSource::Post(_), .. }) {
+                        entered_post = true;
+                        post_pos = pos;
+                    }
+                    enter_msgs.push(m);
+                }
+                if entered_post {
+                    break;
+                }
+            }
+        }
+        for m in enter_msgs {
+            update(&mut ui, &mut inspector, m, &ctx);
+        }
+        assert!(entered_post, "cursor scan should hit a post row in panel 1");
+        assert!(ui.hovered_detail.is_some(), "hovering post must display detail");
+
+        // Re-render into the SAME tree (diffing switches inner feed -> detail view).
+        let mut msgs_in = Vec::new();
+        let mut msgs_out = Vec::new();
+        {
+            let mut el2 = view(&ui, ctx);
+            tree.diff(&el2);
+            let node2 = el2.as_widget_mut().layout(&mut tree, &renderer, &limits);
+
+            // Moving slightly inside the same posts pane keeps detail visible (no flicker).
+            let still_inside = Point::new(post_pos.x + 12.0, post_pos.y);
+            let mut shell_in = Shell::new(&mut msgs_in);
+            el2.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::CursorMoved { position: still_inside }),
+                Layout::new(&node2),
+                mouse::Cursor::Available(still_inside),
+                &renderer,
+                &mut clipboard,
+                &mut shell_in,
+                &viewport,
+            );
+
+            // Moving outside the posts pane must fire on_exit and restore the feed!
+            let outside = Point::new(120.0, 560.0);
+            let mut shell_out = Shell::new(&mut msgs_out);
+            el2.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::CursorMoved { position: outside }),
+                Layout::new(&node2),
+                mouse::Cursor::Available(outside),
+                &renderer,
+                &mut clipboard,
+                &mut shell_out,
+                &viewport,
+            );
+        }
+        for m in msgs_in {
+            update(&mut ui, &mut inspector, m, &ctx);
+        }
+        assert!(ui.hovered_detail.is_some(), "moving inside posts pane must keep detail open");
+        assert!(
+            msgs_out.iter().any(|m| matches!(m, Msg::ClearHover { .. })),
+            "leaving posts pane must publish ClearHover, got {msgs_out:?}"
+        );
+        for m in msgs_out {
+            update(&mut ui, &mut inspector, m, &ctx);
+        }
+        assert!(ui.hovered_detail.is_none(), "post feed must be restored after cursor leaves");
     }
 }

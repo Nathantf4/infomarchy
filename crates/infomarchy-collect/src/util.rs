@@ -2,7 +2,8 @@
 //! `writePrivateStateFile`). **Frozen interface** (architect) — implemented
 //! here so neither collector group has to touch it.
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -38,26 +39,40 @@ pub async fn run_cmd(argv: &[&str], timeout: Duration) -> Result<String> {
     Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
-/// Read at most `limit` bytes of a file as UTF-8 (lossy). `None` if missing
-/// or larger than `limit` (collector.ts `read(path, limit)`).
-pub fn read_bounded(path: &Path, limit: u64) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > limit {
+fn open_regular_nofollow(path: &Path) -> Option<(std::fs::File, u64)> {
+    let flags = nix::fcntl::OFlag::O_NOFOLLOW.bits() | nix::fcntl::OFlag::O_NONBLOCK.bits();
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() {
         return None;
     }
-    std::fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+    Some((f, meta.len()))
 }
 
-/// Read the last `max_bytes` of a file (transcript tails), starting at a line
-/// boundary when the file was cut.
+/// Read at most `limit` bytes of a regular file as UTF-8 (lossy). Opens with
+/// `O_NOFOLLOW | O_NONBLOCK` so symlinks/FIFOs are never followed or blocked on.
+/// Returns `None` if missing, non-regular, or larger than `limit`.
+pub fn read_bounded(path: &Path, limit: u64) -> Option<String> {
+    let (f, len) = open_regular_nofollow(path)?;
+    if len > limit {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(len.min(64 * 1024) as usize);
+    f.take(limit.saturating_add(1)).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > limit {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Read the last `max_bytes` of a regular file (transcript tails), starting at
+/// a line boundary when the file was cut. Opens with `O_NOFOLLOW | O_NONBLOCK`.
 pub fn read_tail(path: &Path, max_bytes: u64) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
+    let (mut f, len) = open_regular_nofollow(path)?;
     let start = len.saturating_sub(max_bytes);
     f.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::with_capacity((len - start) as usize);
-    f.read_to_end(&mut buf).ok()?;
+    let mut buf = Vec::with_capacity((len - start).min(64 * 1024) as usize);
+    f.take(max_bytes).read_to_end(&mut buf).ok()?;
     let mut text = String::from_utf8_lossy(&buf).into_owned();
     if start > 0
         && let Some(nl) = text.find('\n')
@@ -75,7 +90,6 @@ pub fn parse_json_bounded(text: &str, max_bytes: usize) -> Option<serde_json::Va
 /// Atomically write a private (0600) state file: temp file in the same dir,
 /// fsync, rename. Creates `dir` with 0700 if needed.
 pub fn write_private_state_file(dir: &Path, name: &str, text: &str) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     if !dir.exists() {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     }
@@ -113,6 +127,18 @@ mod tests {
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(read_bounded(&p, 2), None);
         assert_eq!(parse_json_bounded("{\"a\":1}", 3), None);
+    }
+
+    #[test]
+    fn read_helpers_refuse_symlinks() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("real.txt");
+        let link = d.path().join("link.txt");
+        std::fs::write(&target, "hello\nworld\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(read_bounded(&target, 1024).as_deref(), Some("hello\nworld\n"));
+        assert_eq!(read_bounded(&link, 1024), None);
+        assert_eq!(read_tail(&link, 1024), None);
     }
 
     #[test]

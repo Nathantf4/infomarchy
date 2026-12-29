@@ -73,20 +73,35 @@ pub struct ParsedProcStat {
 pub async fn collect_machine(ctx: &CollectContext, state: &mut MachineState) -> MachineStats {
     let dt = if state.prev.ts > 0 { (ctx.now - state.prev.ts) as f64 / 1000.0 } else { 0.0 };
     let prev_snapshot = state.prev.clone();
+    let mem_s = collect_mem();
 
-    let (cpu_res, mem_s, disks, net_res, ping_s, gpu_res, gpu_procs, ext_ip_res) = tokio::join!(
+    let procs_ctx = ctx.clone();
+    let prev_for_procs = prev_snapshot.clone();
+    let mem_total = mem_s.total;
+    let procs_handle = tokio::task::spawn_blocking(move || {
+        collect_top_procs(&procs_ctx, &prev_for_procs, dt, mem_total)
+    });
+
+    let detail_ctx = ctx.clone();
+    let prev_for_detail = prev_snapshot.clone();
+    let detail_handle = tokio::task::spawn_blocking(move || {
+        collect_cpu_detail(&detail_ctx, &prev_for_detail, dt)
+    });
+
+    let (cpu_res, disks, net_res, ping_s, gpu_res, gpu_procs, ext_ip_res, procs_join, detail_join) = tokio::join!(
         async { collect_cpu(&prev_snapshot, dt) },
-        async { collect_mem() },
         collect_disks(ctx),
         collect_net(&prev_snapshot, dt),
         collect_ping(),
         collect_gpus(),
         collect_gpu_procs(ctx),
         collect_external_ip(ctx, &prev_snapshot),
+        procs_handle,
+        detail_handle,
     );
 
-    let (procs_stats, proc_ticks) = collect_top_procs(ctx, &prev_snapshot, dt, mem_s.total);
-    let (cpu_detail, raw_cores, raw_rapl) = collect_cpu_detail(ctx, &prev_snapshot, dt);
+    let (procs_stats, proc_ticks) = procs_join.unwrap_or_default();
+    let (cpu_detail, raw_cores, raw_rapl) = detail_join.unwrap_or_default();
 
     // Update PrevState baselines for next tick
     state.prev.cpu = serde_json::json!({
@@ -347,7 +362,7 @@ async fn collect_ping() -> PingStats {
 /// Extract a valid IPv4/IPv6 address from Cloudflare's `/cdn-cgi/trace` output.
 pub fn parse_external_ip_trace(value: &str) -> Option<String> {
     let line = value.lines().find(|l| l.starts_with("ip="))?;
-    let addr = line[3..].trim();
+    let addr = line.strip_prefix("ip=")?.trim();
     if addr.len() > 64 {
         return None;
     }
@@ -866,21 +881,24 @@ fn collect_cpu_detail(
 
 // ---------------------------------------------------------------- BTOP Process table
 
-/// Parse `/proc/<pid>/stat` safely even when `comm` contains spaces or parens.
+/// Parse `/proc/<pid>/stat` safely even when `comm` contains spaces, parens,
+/// or non-ASCII UTF-8 bytes.
 pub fn parse_proc_stat(stat: &str) -> Option<ParsedProcStat> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
-    if close <= open || close + 2 >= stat.len() {
+    if close <= open {
         return None;
     }
-    let f: Vec<&str> = stat[close + 2..].split(' ').collect();
+    let comm = stat.get(open + 1..close)?;
+    let rest = stat.get(close + 1..)?.strip_prefix(' ')?;
+    let f: Vec<&str> = rest.split(' ').collect();
     if f.len() < 22 {
         return None;
     }
     let utime: u64 = f[11].parse().ok()?;
     let stime: u64 = f[12].parse().ok()?;
     Some(ParsedProcStat {
-        comm: stat[open + 1..close].to_owned(),
+        comm: comm.to_owned(),
         state: f[0].to_owned(),
         ppid: f[1].parse().ok()?,
         ticks: utime.saturating_add(stime),
@@ -906,89 +924,58 @@ fn passwd_uids() -> HashMap<u32, String> {
     map
 }
 
-fn collect_top_procs(
-    ctx: &CollectContext,
+/// Build BTOP process rows from a scanned [`crate::ProcTable`], skipping kernel
+/// threads (empty `p.cmd`) to match TS `collector.ts:720` (`scanProcs`).
+pub fn top_procs_from_table(
+    procs: &crate::ProcTable,
     prev: &PrevState,
     dt: f64,
     mem_total: u64,
+    uids: &HashMap<u32, String>,
 ) -> (ProcsStats, serde_json::Map<String, serde_json::Value>) {
-    let uids = passwd_uids();
-    let clk_tck = ctx.procs.clk_tck.max(1) as f64;
+    let clk_tck = procs.clk_tck.max(1) as f64;
     let mut ticks_map = serde_json::Map::new();
     let mut rows: Vec<ProcRow> = Vec::new();
     let mut total_threads: u32 = 0;
 
-    if !ctx.procs.procs.is_empty() {
-        for p in ctx.procs.procs.values() {
-            let key = format!("{}:{}", p.pid, p.start_ticks);
-            ticks_map.insert(key.clone(), serde_json::Value::from(p.cpu_ticks));
-            total_threads = total_threads.saturating_add(p.threads);
-            let cpu = prev
-                .proc_ticks
-                .get(&key)
-                .and_then(|v| v.as_u64())
-                .filter(|_| dt >= MIN_RATE_DT)
-                .map(|before| (100.0 * p.cpu_ticks.saturating_sub(before) as f64 / clk_tck / dt).max(0.0));
-            let user = uids.get(&p.uid).cloned().unwrap_or_else(|| p.uid.to_string());
-            let cmd = ui_string(&redact_credentials(&p.cmd.join(" ")), 200);
-            let mem_pct = if mem_total > 0 { 100.0 * p.rss as f64 / mem_total as f64 } else { 0.0 };
-            rows.push(ProcRow {
-                pid: p.pid,
-                ppid: p.ppid,
-                name: ui_string(&p.comm, 32),
-                cmd,
-                user: ui_string(&user, 24),
-                state: p.state.to_string(),
-                threads: p.threads,
-                cpu,
-                mem: p.rss,
-                mem_pct,
-            });
+    for p in procs.procs.values() {
+        if p.cmd.is_empty() {
+            continue;
         }
-    } else if let Ok(entries) = std::fs::read_dir("/proc") {
-        // Fallback direct /proc read when ProcTable is empty (e.g., standalone machine tick)
-        for entry in entries.flatten() {
-            let fname = entry.file_name();
-            let Some(pid_s) = fname.to_str() else { continue };
-            if !RE_DIGITS.is_match(pid_s) {
-                continue;
-            }
-            let Ok(pid) = pid_s.parse::<i32>() else { continue };
-            let Some(stat_str) = read_sys_file(&format!("/proc/{pid}/stat"), 4096) else { continue };
-            let Some(s) = parse_proc_stat(&stat_str) else { continue };
-            let key = format!("{pid}:{}", s.start);
-            ticks_map.insert(key.clone(), serde_json::Value::from(s.ticks));
-            total_threads = total_threads.saturating_add(s.threads);
-            let cpu = prev
-                .proc_ticks
-                .get(&key)
-                .and_then(|v| v.as_u64())
-                .filter(|_| dt >= MIN_RATE_DT)
-                .map(|before| (100.0 * s.ticks.saturating_sub(before) as f64 / clk_tck / dt).max(0.0));
-            let uid_num = read_sys_file(&format!("/proc/{pid}/status"), 4096)
-                .and_then(|st| RE_UID_LINE.captures(&st).and_then(|c| c[1].parse::<u32>().ok()));
-            let user = uid_num
-                .map(|u| uids.get(&u).cloned().unwrap_or_else(|| u.to_string()))
-                .unwrap_or_default();
-            let cmdline = read_proc_cmdline(pid).unwrap_or_default();
-            let cmd = ui_string(&redact_credentials(&cmdline), 200);
-            let mem = s.rss_pages.saturating_mul(4096);
-            let mem_pct = if mem_total > 0 { 100.0 * mem as f64 / mem_total as f64 } else { 0.0 };
-            rows.push(ProcRow {
-                pid,
-                ppid: s.ppid,
-                name: ui_string(&s.comm, 32),
-                cmd,
-                user: ui_string(&user, 24),
-                state: s.state,
-                threads: s.threads,
-                cpu,
-                mem,
-                mem_pct,
-            });
-        }
+        let key = format!("{}:{}", p.pid, p.start_ticks);
+        ticks_map.insert(key.clone(), serde_json::Value::from(p.cpu_ticks));
+        total_threads = total_threads.saturating_add(p.threads);
+        let cpu = prev
+            .proc_ticks
+            .get(&key)
+            .and_then(|v| v.as_u64())
+            .filter(|_| dt >= MIN_RATE_DT)
+            .map(|before| (100.0 * p.cpu_ticks.saturating_sub(before) as f64 / clk_tck / dt).max(0.0));
+        let user = uids.get(&p.uid).cloned().unwrap_or_else(|| p.uid.to_string());
+        let cmd = ui_string(&redact_credentials(&p.cmd.join(" ")), 200);
+        let mem_pct = if mem_total > 0 { 100.0 * p.rss as f64 / mem_total as f64 } else { 0.0 };
+        rows.push(ProcRow {
+            pid: p.pid,
+            ppid: p.ppid,
+            name: ui_string(&p.comm, 32),
+            cmd,
+            user: ui_string(&user, 24),
+            state: p.state.to_string(),
+            threads: p.threads,
+            cpu,
+            mem: p.rss,
+            mem_pct,
+        });
     }
 
+    finalize_proc_rows(rows, total_threads, ticks_map)
+}
+
+fn finalize_proc_rows(
+    mut rows: Vec<ProcRow>,
+    total_threads: u32,
+    ticks_map: serde_json::Map<String, serde_json::Value>,
+) -> (ProcsStats, serde_json::Map<String, serde_json::Value>) {
     let total = rows.len() as u32;
     rows.sort_by(|a, b| {
         b.cpu
@@ -1010,6 +997,69 @@ fn collect_top_procs(
     }
 
     (ProcsStats { list, total, threads: total_threads }, ticks_map)
+}
+
+fn collect_top_procs(
+    ctx: &CollectContext,
+    prev: &PrevState,
+    dt: f64,
+    mem_total: u64,
+) -> (ProcsStats, serde_json::Map<String, serde_json::Value>) {
+    let uids = passwd_uids();
+    if !ctx.procs.procs.is_empty() {
+        return top_procs_from_table(&ctx.procs, prev, dt, mem_total, &uids);
+    }
+
+    let clk_tck = ctx.procs.clk_tck.max(1) as f64;
+    let mut ticks_map = serde_json::Map::new();
+    let mut rows: Vec<ProcRow> = Vec::new();
+    let mut total_threads: u32 = 0;
+
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        // Fallback direct /proc read when ProcTable is empty; skip kernel threads (empty cmdline)
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(pid_s) = fname.to_str() else { continue };
+            if !RE_DIGITS.is_match(pid_s) {
+                continue;
+            }
+            let Ok(pid) = pid_s.parse::<i32>() else { continue };
+            let Some(cmdline) = read_proc_cmdline(pid) else { continue };
+            let Some(stat_str) = read_sys_file(&format!("/proc/{pid}/stat"), 4096) else { continue };
+            let Some(s) = parse_proc_stat(&stat_str) else { continue };
+            let key = format!("{pid}:{}", s.start);
+            ticks_map.insert(key.clone(), serde_json::Value::from(s.ticks));
+            total_threads = total_threads.saturating_add(s.threads);
+            let cpu = prev
+                .proc_ticks
+                .get(&key)
+                .and_then(|v| v.as_u64())
+                .filter(|_| dt >= MIN_RATE_DT)
+                .map(|before| (100.0 * s.ticks.saturating_sub(before) as f64 / clk_tck / dt).max(0.0));
+            let uid_num = read_sys_file(&format!("/proc/{pid}/status"), 4096)
+                .and_then(|st| RE_UID_LINE.captures(&st).and_then(|c| c[1].parse::<u32>().ok()));
+            let user = uid_num
+                .map(|u| uids.get(&u).cloned().unwrap_or_else(|| u.to_string()))
+                .unwrap_or_default();
+            let cmd = ui_string(&redact_credentials(&cmdline), 200);
+            let mem = s.rss_pages.saturating_mul(4096);
+            let mem_pct = if mem_total > 0 { 100.0 * mem as f64 / mem_total as f64 } else { 0.0 };
+            rows.push(ProcRow {
+                pid,
+                ppid: s.ppid,
+                name: ui_string(&s.comm, 32),
+                cmd,
+                user: ui_string(&user, 24),
+                state: s.state,
+                threads: s.threads,
+                cpu,
+                mem,
+                mem_pct,
+            });
+        }
+    }
+
+    finalize_proc_rows(rows, total_threads, ticks_map)
 }
 
 fn read_proc_cmdline(pid: i32) -> Option<String> {
@@ -1198,6 +1248,37 @@ relative     50000000000  10000000000  40000000000
         assert_eq!(parsed.threads, 4);
         assert_eq!(parsed.start, 99999);
         assert_eq!(parsed.rss_pages, 256);
+        // Malformed UTF-8 immediately after ')' must never panic
+        assert!(parse_proc_stat("12 (foo)érest").is_none());
+
+        // P1-2: kernel threads (empty cmd) are excluded from procs list, total, and thread sum
+        let mut tbl = crate::ProcTable { clk_tck: 100, ..Default::default() };
+        tbl.procs.insert(2, crate::Proc { pid: 2, ppid: 0, comm: "kthreadd".into(), cmd: vec![], state: 'S', threads: 1, ..Default::default() });
+        tbl.procs.insert(3, crate::Proc { pid: 3, ppid: 2, comm: "kworker/0:0".into(), cmd: vec![], state: 'I', threads: 1, ..Default::default() });
+        tbl.procs.insert(100, crate::Proc {
+            pid: 100,
+            ppid: 1,
+            comm: "python".into(),
+            cmd: vec!["python".into(), "train.py".into()],
+            state: 'R',
+            uid: 1000,
+            threads: 4,
+            start_ticks: 500,
+            cpu_ticks: 300,
+            rss: 1024 * 1024,
+            ..Default::default()
+        });
+        let mut prev = PrevState::default();
+        prev.proc_ticks.insert("100:500".into(), serde_json::Value::from(100u64));
+        let uids = HashMap::from([(1000u32, "nathan".to_owned())]);
+        let (pstats, ticks) = top_procs_from_table(&tbl, &prev, 2.0, 100 * 1024 * 1024, &uids);
+        assert_eq!(pstats.total, 1);
+        assert_eq!(pstats.threads, 4);
+        assert_eq!(pstats.list.len(), 1);
+        assert_eq!(pstats.list[0].pid, 100);
+        assert_eq!(pstats.list[0].cpu, Some(100.0));
+        assert!(ticks.contains_key("100:500"));
+        assert!(!ticks.contains_key("2:0"));
 
         let pmon = "\
 # gpu         pid  type     sm    mem    enc    dec     fb    command

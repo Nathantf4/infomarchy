@@ -3,17 +3,22 @@
 //! optional breathing glow outline, modal panel wrapper, and header-strip
 //! drag-to-reorder widget.
 
+use std::time::{Duration, Instant};
+
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
 use iced::advanced::widget::{self, tree, Tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget};
 use iced::widget::{column, container, row, space, text};
-use iced::{mouse, Alignment, Border, Element, Event, Length, Point, Rectangle, Size, Theme, Vector};
+use iced::{mouse, window, Alignment, Border, Element, Event, Length, Point, Rectangle, Size, Theme, Vector};
 use infomarchy_core::theme::{font, spacing, Rgba};
 use infomarchy_core::OmarchyTheme;
 
 use crate::common::color;
+use crate::widgets::meter::ease_out_back;
 use crate::widgets::{MONO, MONO_BOLD};
+
+const SNAP_BACK_DURATION: Duration = Duration::from_millis(170);
 
 /// Options for [`card_with_opts`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -288,6 +293,25 @@ struct DragState {
     dragging: bool,
     origin: Point,
     offset: f32,
+    snap_from: f32,
+    snap_started: Option<Instant>,
+}
+
+impl DragState {
+    fn visual_offset(&self, now: Instant) -> f32 {
+        if self.dragging {
+            return self.offset;
+        }
+        if let Some(started) = self.snap_started {
+            let elapsed = now.saturating_duration_since(started).as_secs_f32();
+            let dur = SNAP_BACK_DURATION.as_secs_f32();
+            if elapsed < dur {
+                let eased = ease_out_back(elapsed / dur);
+                return self.snap_from * (1.0 - eased);
+            }
+        }
+        0.0
+    }
 }
 
 struct DragReorder<'a, M> {
@@ -371,6 +395,16 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for DragReorder<'_, M> {
         let bounds = layout.bounds();
 
         if !state.dragging {
+            if let Event::Window(window::Event::RedrawRequested(now)) = event
+                && let Some(started) = state.snap_started
+            {
+                if now.saturating_duration_since(started) < SNAP_BACK_DURATION {
+                    shell.request_redraw();
+                } else {
+                    state.snap_started = None;
+                    state.snap_from = 0.0;
+                }
+            }
             // Check header drag grab BEFORE passing to SwallowClick inside `content`,
             // since SwallowClick captures unhandled presses inside bounds.
             if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)))
@@ -379,6 +413,8 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for DragReorder<'_, M> {
                 state.dragging = true;
                 state.origin = pos;
                 state.offset = 0.0;
+                state.snap_started = None;
+                state.snap_from = 0.0;
                 shell.capture_event();
                 shell.request_redraw();
                 return;
@@ -415,6 +451,11 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for DragReorder<'_, M> {
                     } else {
                         shell.publish(self.on_prev.clone());
                     }
+                    state.snap_started = None;
+                    state.snap_from = 0.0;
+                } else if state.offset.abs() > 1.0 {
+                    state.snap_from = state.offset;
+                    state.snap_started = Some(Instant::now());
                 }
                 state.dragging = false;
                 state.offset = 0.0;
@@ -465,10 +506,11 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for DragReorder<'_, M> {
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_ref::<DragState>();
-        if state.dragging && state.offset.abs() > 0.5 {
+        let vis = state.visual_offset(Instant::now());
+        if vis.abs() > 0.5 {
             let translation = match self.axis {
-                DragAxis::Horizontal => Vector::new(state.offset, 0.0),
-                DragAxis::Vertical => Vector::new(0.0, state.offset),
+                DragAxis::Horizontal => Vector::new(vis, 0.0),
+                DragAxis::Vertical => Vector::new(0.0, vis),
             };
             renderer.with_translation(translation, |renderer| {
                 self.content

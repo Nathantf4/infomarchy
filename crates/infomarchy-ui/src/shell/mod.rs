@@ -15,7 +15,7 @@ pub mod style;
 pub mod surfaces;
 pub mod wallpaper;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -29,10 +29,10 @@ use iced_layershell::build_pattern::daemon;
 use iced_layershell::reexport::{Anchor, KeyboardInteractivity, Layer};
 use iced_layershell::settings::{LayerShellSettings, Settings, StartMode};
 use iced_layershell::to_layer_message;
-use infomarchy_actions::hyprland::Monitor;
 use infomarchy_actions::settings_store::SettingsStore;
 use infomarchy_actions::theme_watch::ThemeEvent;
 use infomarchy_core::ipc::{IpcCommand, IpcResponse, Toggle};
+use infomarchy_core::settings::{EXTENSION_SECTIONS, SECTION_DEFINITIONS};
 use infomarchy_core::{paths, ActionRequest, ActionResult, DashboardSettings, OmarchyTheme, Snapshot};
 
 pub use bridge::{CollectorControl, DaemonHandles, IpcTicket};
@@ -118,6 +118,25 @@ fn filter_event(event: Event, status: event::Status, id: Id) -> Option<Message> 
     }
 }
 
+/// Two-tier animation cadence so idle/ambient pulses don't burn CPU (`P1 #4`):
+/// * `None`: zero timer subscription (~0 % idle CPU).
+/// * `Slow` (125 ms / 8 fps): gentle ambient busy-dot pulses, breathing glows,
+///   and confirm/preview/privacy countdowns.
+/// * `Fast` (33 ms / 30 fps): short 300 ms wallpaper opacity fades only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnimationCadence {
+    None,
+    Slow,
+    Fast,
+}
+
+/// True only for known built-in (`SECTION_DEFINITIONS`) or extension
+/// (`EXTENSION_SECTIONS`) section IDs (`P2 #3`).
+pub fn is_valid_section_id(id: &str) -> bool {
+    SECTION_DEFINITIONS.iter().any(|(s, _)| *s == id)
+        || EXTENSION_SECTIONS.iter().any(|(s, _, _)| *s == id)
+}
+
 #[to_layer_message(multi)]
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -160,9 +179,12 @@ pub enum Message {
     DismissModal,
     EmptyDeskBgSwitch,
     RoundingLoaded(Option<i64>),
-    MonitorsLoaded(Vec<Monitor>, HashSet<String>),
+    MonitorsLoaded(surfaces::MonitorSnapshot),
+    OverlayMonitorsReady(surfaces::MonitorSnapshot),
+    DisplayPowerPoll,
     HymissionPoll,
     HymissionLoaded(Option<HashMap<String, f32>>),
+    ForceExit,
     WallpaperDecoded {
         path: PathBuf,
         width: u32,
@@ -185,6 +207,8 @@ pub struct App {
     pub wallpaper_fade: wallpaper::WallpaperFade,
     pub wallpaper_opacity: f32,
     pub surfaces: surfaces::Surfaces,
+    pub overlay_opening: bool,
+    pub quitting: bool,
     pub hymission_active: bool,
     pub cards: cards::State,
     pub charts: charts::State,
@@ -219,6 +243,8 @@ impl App {
             wallpaper_cache: wallpaper::WallpaperCache::new(bg_path),
             wallpaper_fade: wallpaper::WallpaperFade::settled(initial_opacity),
             surfaces: surfaces::Surfaces::default(),
+            overlay_opening: false,
+            quitting: false,
             hymission_active: false,
             cards: cards::State::default(),
             charts: charts::State::default(),
@@ -233,7 +259,7 @@ impl App {
         app.push_visibility();
         let startup = Task::batch([
             Task::perform(fetch_hypr_rounding(), Message::RoundingLoaded),
-            Task::perform(fetch_monitors_and_fullscreen(), |(m, fs)| Message::MonitorsLoaded(m, fs)),
+            Task::perform(surfaces::query_monitor_snapshot(), Message::MonitorsLoaded),
             Task::perform(surfaces::query_hymission_stage(), Message::HymissionLoaded),
         ]);
         (app, startup)
@@ -255,9 +281,13 @@ impl App {
     }
 
     fn push_visibility(&self) {
+        let overlay_open = self.surfaces.overlay_open() || self.overlay_opening;
+        // When all displays are DPMS-off or session-locked (and no overlay is open),
+        // tell the collector the desk isn't visible so it slows to 16 s / pauses.
+        let effective_visible = self.settings.dashboard_visible && (!self.surfaces.display_suspended() || overlay_open);
         bridge::control(CollectorControl::Visibility {
-            dashboard_visible: self.settings.dashboard_visible,
-            overlay_open: self.surfaces.overlay_open(),
+            dashboard_visible: effective_visible,
+            overlay_open,
             alerts_enabled: self.settings.notifications_enabled,
         });
     }
@@ -315,10 +345,16 @@ impl App {
     fn apply_settings(&mut self, change: SettingsChange) {
         match change {
             SettingsChange::ToggleSection(id) => {
+                if !is_valid_section_id(&id) {
+                    return;
+                }
                 let on = self.settings.section_enabled(&id);
                 self.settings.sections.insert(id, !on);
             }
             SettingsChange::SetSection(id, v) => {
+                if !is_valid_section_id(&id) {
+                    return;
+                }
                 self.settings.sections.insert(id, v);
             }
             SettingsChange::MuteAttention { key, until } => match until {
@@ -426,28 +462,42 @@ impl App {
     }
 
     fn open_overlay(&mut self) -> Task<Message> {
-        if self.surfaces.overlay_open() {
+        if self.surfaces.overlay_open() || self.overlay_opening {
             return Task::none();
         }
+        self.overlay_opening = true;
         self.selected_pid = None;
         self.demo = paths::demo_marker().exists();
         let bg_task = self.reload_background();
-        let specs = self.surfaces.build_overlay_specs();
-        let mut tasks = vec![
+        self.push_visibility();
+        bridge::control(CollectorControl::Refresh);
+        // P1 #8: refresh Hyprland monitors FIRST so Exclusive keyboard focus
+        // lands on the currently focused output (including after focus change or hotplug).
+        Task::batch([
             bg_task,
-            Task::perform(fetch_monitors_and_fullscreen(), |(m, fs)| Message::MonitorsLoaded(m, fs)),
-        ];
+            Task::perform(surfaces::query_monitor_snapshot(), Message::OverlayMonitorsReady),
+        ])
+    }
+
+    fn finish_open_overlay(&mut self, snap: surfaces::MonitorSnapshot) -> Task<Message> {
+        if !self.overlay_opening {
+            return Task::none();
+        }
+        self.overlay_opening = false;
+        self.surfaces.apply_monitor_snapshot(snap);
+        let specs = self.surfaces.build_overlay_specs();
+        let mut tasks = Vec::with_capacity(specs.len());
         for settings in specs {
             let id = Id::unique();
             self.surfaces.overlays.insert(id);
             tasks.push(Task::done(Message::NewLayerShell { settings, id }));
         }
         self.push_visibility();
-        bridge::control(CollectorControl::Refresh);
         Task::batch(tasks)
     }
 
     fn close_overlay(&mut self) -> Task<Message> {
+        self.overlay_opening = false;
         self.about_open = false;
         self.selected_pid = None;
         let ids: Vec<Id> = self.surfaces.overlays.drain().collect();
@@ -456,6 +506,27 @@ impl App {
         }
         self.push_visibility();
         Task::batch(ids.into_iter().map(|id| Task::done(Message::RemoveWindow(id))).collect::<Vec<_>>())
+    }
+
+    /// Explicitly close every layer surface before exiting so Hyprland doesn't
+    /// retain a stranded fade-out layer on asleep outputs (`#51` DP-2 finding).
+    fn initiate_quit(&mut self) -> Task<Message> {
+        bridge::control(CollectorControl::Shutdown);
+        self.quitting = true;
+        self.overlay_opening = false;
+        let ids = self.surfaces.all_window_ids();
+        if ids.is_empty() {
+            return iced::exit();
+        }
+        let mut tasks: Vec<Task<Message>> = ids
+            .into_iter()
+            .map(|id| Task::done(Message::RemoveWindow(id)))
+            .collect();
+        tasks.push(Task::perform(
+            async { tokio::time::sleep(Duration::from_millis(150)).await },
+            |()| Message::ForceExit,
+        ));
+        Task::batch(tasks)
     }
 
     /// Dispatch desktop notifications for newly eligible events (`Infomarchy.qml`
@@ -487,7 +558,8 @@ impl App {
         let resp = match cmd {
             IpcCommand::Ping => IpcResponse::ok(),
             IpcCommand::Overlay { op } => {
-                let open = op.apply(self.surfaces.overlay_open());
+                let currently_open = self.surfaces.overlay_open() || self.overlay_opening;
+                let open = op.apply(currently_open);
                 if op != Toggle::Get {
                     task = if open { self.open_overlay() } else { self.close_overlay() };
                 }
@@ -509,11 +581,15 @@ impl App {
                 IpcResponse::with_data(self.settings.privacy_mode.into())
             }
             IpcCommand::Section { id, op } => {
-                let v = op.apply(self.settings.section_enabled(&id));
-                if op != Toggle::Get {
-                    self.apply_settings(SettingsChange::SetSection(id, v));
+                if !is_valid_section_id(&id) {
+                    IpcResponse::err(format!("unknown section: {id}"))
+                } else {
+                    let v = op.apply(self.settings.section_enabled(&id));
+                    if op != Toggle::Get {
+                        self.apply_settings(SettingsChange::SetSection(id, v));
+                    }
+                    IpcResponse::with_data(v.into())
                 }
-                IpcResponse::with_data(v.into())
             }
             IpcCommand::Notifications { op } => {
                 let v = op.apply(self.settings.notifications_enabled);
@@ -613,8 +689,7 @@ impl App {
                 IpcResponse::ok()
             }
             IpcCommand::Quit => {
-                bridge::control(CollectorControl::Shutdown);
-                task = iced::exit();
+                task = self.initiate_quit();
                 IpcResponse::ok()
             }
         };
@@ -630,13 +705,8 @@ impl App {
     fn geometry_report(&self) -> serde_json::Value {
         let gap = (infomarchy_core::theme::spacing::LG * self.theme.spacing_scale * self.theme.font_scale).round();
         let pad = (infomarchy_core::theme::spacing::XL * self.theme.spacing_scale * self.theme.font_scale).round();
-        let primary_size = self
-            .surfaces
-            .sizes
-            .values()
-            .copied()
-            .max_by_key(|(w, h)| u64::from(*w) * u64::from(*h))
-            .unwrap_or((1920, 1080));
+        let sizes: Vec<(u32, u32)> = self.surfaces.sizes.values().copied().collect();
+        let primary_size = surfaces::select_primary_size(&sizes);
         let g = layout::compute_geometry(
             primary_size.0 as f32,
             primary_size.1 as f32,
@@ -766,7 +836,10 @@ impl App {
         match message {
             Message::Snapshot(s) => {
                 self.snapshot = s;
-                self.charts.invalidate();
+                // Avoid forcing GPU canvas redraws while displays are asleep/locked & no overlay open.
+                if !self.surfaces.display_suspended() || self.surfaces.overlay_open() {
+                    self.charts.invalidate();
+                }
                 self.sync_external_settings();
                 self.cards.sync_snapshot(
                     &self.snapshot,
@@ -774,13 +847,7 @@ impl App {
                     infomarchy_core::now_ms(),
                 );
                 let notify_task = self.dispatch_notifications();
-                let mon_task = if self.surfaces.monitors.is_empty() {
-                    Task::none()
-                } else {
-                    Task::perform(fetch_fullscreen_monitors(self.surfaces.monitors.clone()), |(m, fs)| {
-                        Message::MonitorsLoaded(m, fs)
-                    })
-                };
+                let mon_task = Task::perform(surfaces::query_monitor_snapshot(), Message::MonitorsLoaded);
                 Task::batch([notify_task, mon_task])
             }
             Message::Ipc(t) => self.handle_ipc(t),
@@ -807,10 +874,16 @@ impl App {
             }
             Message::SurfaceClosed(id) => {
                 self.surfaces.remove_window(id);
+                if self.quitting && self.surfaces.all_window_ids().is_empty() {
+                    return iced::exit();
+                }
                 if !self.surfaces.overlay_open() {
                     self.push_visibility();
                 }
                 Task::none()
+            }
+            Message::ForceExit => {
+                if self.quitting { iced::exit() } else { Task::none() }
             }
             Message::AnimTick => {
                 let now = Instant::now();
@@ -938,12 +1011,22 @@ impl App {
                 }
                 Task::none()
             }
-            Message::MonitorsLoaded(monitors, fullscreen) => {
-                if !monitors.is_empty() {
-                    self.surfaces.monitors = monitors;
+            Message::MonitorsLoaded(snap) => {
+                let was_suspended = self.surfaces.display_suspended();
+                self.surfaces.apply_monitor_snapshot(snap);
+                let now_suspended = self.surfaces.display_suspended();
+                if was_suspended != now_suspended {
+                    self.push_visibility();
+                    if !now_suspended {
+                        self.charts.invalidate();
+                        bridge::control(CollectorControl::Refresh);
+                    }
                 }
-                self.surfaces.fullscreen_monitors = fullscreen;
                 Task::none()
+            }
+            Message::OverlayMonitorsReady(snap) => self.finish_open_overlay(snap),
+            Message::DisplayPowerPoll => {
+                Task::perform(surfaces::query_monitor_snapshot(), Message::MonitorsLoaded)
             }
             Message::HymissionPoll => {
                 Task::perform(surfaces::query_hymission_stage(), Message::HymissionLoaded)
@@ -1083,51 +1166,74 @@ impl App {
             Subscription::run(bridge::theme_stream),
             event::listen_with(filter_event),
         ];
-        if self.animating() {
-            subs.push(iced::time::every(Duration::from_millis(33)).map(|_| Message::AnimTick));
+        match self.animation_cadence() {
+            AnimationCadence::Fast => {
+                subs.push(iced::time::every(Duration::from_millis(33)).map(|_| Message::AnimTick));
+            }
+            AnimationCadence::Slow => {
+                subs.push(iced::time::every(Duration::from_millis(125)).map(|_| Message::AnimTick));
+            }
+            AnimationCadence::None => {}
         }
-        if self.hymission_active {
+        // While asleep/locked, collector may be paused (e.g. notifications off);
+        // keep one light 3 s monitor power poll so waking displays resumes the desk immediately.
+        if self.surfaces.display_suspended() && !self.surfaces.overlay_open() {
+            subs.push(iced::time::every(Duration::from_secs(3)).map(|_| Message::DisplayPowerPoll));
+        }
+        if self.hymission_active && !self.surfaces.display_suspended() {
             subs.push(iced::time::every(Duration::from_millis(1500)).map(|_| Message::HymissionPoll));
         }
         Subscription::batch(subs)
     }
 
-    /// True ONLY while something visually animates (wallpaper fade, privacy
-    /// unlock countdown, busy dots, breathing card glows, breathing NEXT ACTIONS
-    /// chip). Suspended when dashboard is hidden or all monitors are fullscreen
-    /// (with no overlay open) so idle CPU stays ≈ 0 %.
-    pub fn animating(&self) -> bool {
+    /// Required animation timer cadence (`P1 #4`):
+    /// * `Fast` (33 ms / 30 fps) ONLY for short 300 ms wallpaper opacity fades.
+    /// * `Slow` (125 ms / 8 fps) for ambient busy-dot pulses, breathing glows,
+    ///   privacy countdown, and preview/confirm timers.
+    /// * `None` (0 wakeups/sec) when idle, hidden, all monitors fullscreen
+    ///   (no overlay), or displays are DPMS-off / session-locked (no overlay).
+    pub fn animation_cadence(&self) -> AnimationCadence {
         let now = self.anim_now;
-        if self.wallpaper_fade.is_animating(now) || self.privacy_unlock.is_active(now) {
-            return true;
+        let overlay_open = self.surfaces.overlay_open();
+
+        if self.surfaces.display_suspended() && !overlay_open {
+            return AnimationCadence::None;
+        }
+        if self.wallpaper_fade.is_animating(now) {
+            return AnimationCadence::Fast;
+        }
+        if self.privacy_unlock.is_active(now) {
+            return AnimationCadence::Slow;
         }
         if !self.settings.dashboard_visible {
-            return false;
+            return AnimationCadence::None;
         }
-        if !self.surfaces.overlay_open() && self.surfaces.all_monitors_fullscreen() {
-            return false;
+        if !overlay_open && self.surfaces.all_monitors_fullscreen() {
+            return AnimationCadence::None;
         }
         let s = &self.settings;
         let now_ms = infomarchy_core::now_ms();
         let pf = self.project_filter.as_deref();
-        let ctx = self.ctx(0.0, self.surfaces.overlay_open());
+        let ctx = self.ctx(0.0, overlay_open);
 
         if self.cards.animating(&ctx) {
-            return true;
+            return AnimationCadence::Slow;
         }
-        // NEXT ACTIONS breathing strip chip (even if card itself is hidden)
         if layout::visible_attention_count(&self.snapshot, s, pf, now_ms) > 0 {
-            return true;
+            return AnimationCadence::Slow;
         }
-        // WHAT CHANGED cyan glow
         if s.section_enabled("changes") && layout::has_unseen_changes(&self.snapshot, s, pf) {
-            return true;
+            return AnimationCadence::Slow;
         }
-        // PROJECT HEALTH red glow
         if s.section_enabled("projects") && layout::has_blocked_project(&self.snapshot) {
-            return true;
+            return AnimationCadence::Slow;
         }
-        false
+        AnimationCadence::None
+    }
+
+    /// Convenience predicate for tests & callers (`animation_cadence() != None`).
+    pub fn animating(&self) -> bool {
+        self.animation_cadence() != AnimationCadence::None
     }
 }
 
@@ -1204,7 +1310,6 @@ async fn fetch_hypr_rounding() -> Option<i64> {
     if let Some(r) = infomarchy_actions::hyprland::rounding().await {
         return Some(r);
     }
-    // Direct fallback while actions stub is still being wired.
     let out = tokio::process::Command::new("hyprctl")
         .args(["-j", "getoption", "decoration:rounding"])
         .output()
@@ -1215,28 +1320,6 @@ async fn fetch_hypr_rounding() -> Option<i64> {
     }
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     v.get("int").and_then(|n| n.as_i64())
-}
-
-async fn fetch_monitors_and_fullscreen() -> (Vec<Monitor>, HashSet<String>) {
-    let mut monitors = infomarchy_actions::hyprland::monitors().await;
-    if monitors.is_empty()
-        && let Ok(out) = tokio::process::Command::new("hyprctl").args(["-j", "monitors"]).output().await
-        && out.status.success()
-        && let Ok(parsed) = serde_json::from_slice::<Vec<Monitor>>(&out.stdout)
-    {
-        monitors = parsed;
-    }
-    fetch_fullscreen_monitors(monitors).await
-}
-
-async fn fetch_fullscreen_monitors(monitors: Vec<Monitor>) -> (Vec<Monitor>, HashSet<String>) {
-    let mut fs = HashSet::new();
-    for m in &monitors {
-        if infomarchy_actions::hyprland::monitor_has_fullscreen(&m.name).await {
-            fs.insert(m.name.clone());
-        }
-    }
-    (monitors, fs)
 }
 
 #[cfg(test)]
@@ -1282,6 +1365,8 @@ mod tests {
             wallpaper_fade: wallpaper::WallpaperFade::settled(0.32),
             wallpaper_opacity: 0.32,
             surfaces: surfaces::Surfaces::default(),
+            overlay_opening: false,
+            quitting: false,
             hymission_active: false,
             cards: cards::State::default(),
             charts: charts::State::default(),
@@ -1311,10 +1396,21 @@ mod tests {
         assert_eq!(app.wallpaper_fade.target(), 1.0);
         assert!(!app.store.load().dashboard_visible);
 
-        // Section toggle persists
+        // Section toggle persists; unknown section is rejected and never saved (P2 #3)
         let (r, _) = app.handle_ipc_command(IpcCommand::Section { id: "procs".into(), op: Toggle::Set(false) });
         assert_eq!(r.data, Some(serde_json::json!(false)));
         assert!(!app.settings.section_enabled("procs"));
+
+        let (bad, _) = app.handle_ipc_command(IpcCommand::Section { id: "nosuch".into(), op: Toggle::Toggle });
+        assert!(!bad.ok);
+        assert!(bad.error.as_deref().unwrap_or("").contains("unknown section"));
+        assert!(!app.settings.sections.contains_key("nosuch"));
+        assert!(!app.store.load().sections.contains_key("nosuch"));
+
+        // Extension section `lanes` IS valid
+        let (ext, _) = app.handle_ipc_command(IpcCommand::Section { id: "lanes".into(), op: Toggle::Set(true) });
+        assert!(ext.ok);
+        assert!(app.settings.section_enabled("lanes"));
 
         // Privacy Toggle uses 1x on / 3x off; Set(false) turns off immediately
         let (r, _) = app.handle_ipc_command(IpcCommand::Privacy { op: Toggle::Toggle });
@@ -1335,9 +1431,13 @@ mod tests {
         let (r, _) = app.handle_ipc_command(IpcCommand::OllamaHost { value: Some("user:pw@evil".into()) });
         assert_eq!(r.data, Some(serde_json::json!("http://localhost:11434")), "invalid host rejected");
 
-        // Geometry & SessionsSnapshot include expected keys
+        // Geometry tie-breaks landscape DP-3 (2560x1440) over portrait DP-1 (1440x2560) (P2 #7)
+        app.surfaces.record_size(Id::unique(), 1440.0, 2560.0);
+        app.surfaces.record_size(Id::unique(), 2560.0, 1440.0);
+        app.surfaces.record_size(Id::unique(), 640.0, 480.0);
         let (g, _) = app.handle_ipc_command(IpcCommand::Geometry);
-        assert!(g.data.as_ref().unwrap().get("rightColumnWidth").is_some());
+        assert_eq!(g.data.as_ref().unwrap().get("view"), Some(&serde_json::json!(2560.0)));
+        assert_eq!(g.data.as_ref().unwrap().get("rightColumnWidth"), Some(&serde_json::json!(560.0)));
         let (ss, _) = app.handle_ipc_command(IpcCommand::SessionsSnapshot);
         assert!(ss.data.as_ref().unwrap().get("swarms").is_some());
     }
@@ -1374,25 +1474,63 @@ mod tests {
     }
 
     #[test]
-    fn animating_is_false_when_idle_or_fullscreen() {
+    fn animation_cadence_throttles_pulses_and_suspends_when_asleep_or_locked() {
         let d = TestDir::new();
         let mut app = test_app(&d);
-        assert!(!app.animating(), "idle desk must not run 30 fps tick");
+        assert_eq!(app.animation_cadence(), AnimationCadence::None, "idle desk runs 0 ticks");
 
-        // Busy session turns animation on
+        // Busy session uses Slow (8 fps) cadence, NOT Fast (30 fps)
         let mut snap = Snapshot::default();
         snap.ai.sessions.push(AiSession { provider: "claude".into(), pid: 1, busy: true, ..Default::default() });
         app.snapshot = Arc::new(snap);
-        assert!(app.animating());
+        assert_eq!(app.animation_cadence(), AnimationCadence::Slow);
+
+        // Short wallpaper fade uses Fast (30 fps) cadence
+        app.retarget_wallpaper_fade();
+        app.wallpaper_fade.set_target(1.0, app.anim_now);
+        assert_eq!(app.animation_cadence(), AnimationCadence::Fast);
+        app.wallpaper_fade.jump(0.32);
+        assert_eq!(app.animation_cadence(), AnimationCadence::Slow);
+
+        // DPMS-off suspends animations completely when no overlay is open
+        app.surfaces.all_monitors_asleep = true;
+        assert_eq!(app.animation_cadence(), AnimationCadence::None);
+        app.surfaces.all_monitors_asleep = false;
+
+        // Session lock suspends animations completely when no overlay is open
+        app.surfaces.session_locked = true;
+        assert_eq!(app.animation_cadence(), AnimationCadence::None);
+        app.surfaces.session_locked = false;
 
         // Fullscreen on all monitors suspends desk animation when overlay closed
-        app.surfaces.monitors = vec![Monitor { name: "DP-3".into(), ..Default::default() }];
+        app.surfaces.monitors = vec![infomarchy_actions::hyprland::Monitor { name: "DP-3".into(), ..Default::default() }];
         app.surfaces.fullscreen_monitors.insert("DP-3".into());
-        assert!(!app.animating());
+        assert_eq!(app.animation_cadence(), AnimationCadence::None);
 
-        // Opening overlay resumes animation
+        // Opening overlay resumes Slow cadence
         app.surfaces.overlays.insert(Id::unique());
-        assert!(app.animating());
+        assert_eq!(app.animation_cadence(), AnimationCadence::Slow);
+    }
+
+    #[test]
+    fn open_overlay_waits_for_fresh_monitor_snapshot_before_spawning() {
+        let d = TestDir::new();
+        let mut app = test_app(&d);
+        let _ = app.open_overlay();
+        assert!(app.overlay_opening);
+        assert!(!app.surfaces.overlay_open(), "defers NewLayerShell until fresh monitor snapshot arrives");
+
+        let snap = surfaces::MonitorSnapshot {
+            monitors: vec![
+                infomarchy_actions::hyprland::Monitor { name: "DP-1".into(), width: 2560, height: 1440, transform: 3, focused: true, ..Default::default() },
+                infomarchy_actions::hyprland::Monitor { name: "DP-3".into(), width: 2560, height: 1440, transform: 0, focused: false, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let _ = app.finish_open_overlay(snap);
+        assert!(!app.overlay_opening);
+        assert_eq!(app.surfaces.overlays.len(), 2);
+        assert!(app.surfaces.monitors[0].focused, "uses freshly queried focused output");
     }
 
     #[test]

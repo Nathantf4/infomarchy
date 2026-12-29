@@ -7,7 +7,8 @@
 
 use iced::alignment::Vertical;
 use iced::mouse;
-use iced::widget::canvas::{self, Action, Cache, Event, Geometry, Path, Stroke, Text};
+use iced::widget::canvas::{self, Action, Event, Geometry, Path, Stroke, Text};
+use iced::widget::text::Wrapping;
 use iced::widget::{canvas as canvas_widget, column, row, space, text, Row};
 use iced::{Alignment, Color, Element, Length, Pixels, Point, Rectangle, Renderer, Theme};
 use infomarchy_core::theme::{font, spacing, Rgba};
@@ -15,22 +16,61 @@ use infomarchy_core::usage::{ProviderUsage, UsageLimit, UsageLimits};
 use infomarchy_core::OmarchyTheme;
 
 use crate::charts::{
-    chip_tag, elided_meter, fmt_money, fmt_tokens, fmt_until, provider_label,
+    chip_tag, elided_meter, fmt_money, fmt_tokens, fmt_until, provider_label, MultiSizeCache,
 };
 use crate::common::{color, Effect, ViewCtx};
 use crate::widgets::{card, elide_right, MONO, MONO_BOLD};
 
 #[derive(Debug, Default)]
 pub struct UsageUi {
-    pub cache: Cache,
-    /// Selected provider filter (`None` = show all ready providers).
+    pub cache: MultiSizeCache,
+    /// Explicitly selected provider filter (`None` = auto-focus default when >2 providers).
     pub provider: Option<String>,
+    /// True when the user clicked the active provider chip to expand ALL providers.
+    pub show_all: bool,
     /// `false` = `TOKENS`, `true` = `≈ $ VALUE`.
     pub value_mode: bool,
     /// `false` = `PERCENT`, `true` = `FORECAST`.
     pub percent_mode: bool,
     /// Hovered day index (`0..7`) on the 7-day trend chart.
     pub hovered_day: Option<usize>,
+}
+
+/// Resolve the active provider filter:
+/// - `show_all == true` -> `None` (show every ready provider).
+/// - explicit `provider` present in `usage` -> `Some(provider)`.
+/// - auto default when >2 ready providers (e.g. Nathan's 7-provider desk) ->
+///   prefer `"claude"` if ready, else the highest-7d-volume ready provider, so
+///   the right column stays compact and matches Nathan's golden screenshot!
+/// - `<= 2` ready providers -> `None` (both fit comfortably).
+pub fn effective_provider<'a>(
+    ui: &'a UsageUi,
+    usage: &'a UsageLimits,
+) -> Option<&'a str> {
+    if ui.show_all {
+        return None;
+    }
+    let ready: Vec<(&String, &ProviderUsage)> =
+        usage.iter().filter(|(_, u)| u.ready).collect();
+    if let Some(p) = ui.provider.as_deref()
+        && ready.iter().any(|(k, _)| k.as_str() == p)
+    {
+        return Some(p);
+    }
+    if ready.len() <= 2 {
+        return None;
+    }
+    if let Some((k, _)) = ready.iter().find(|(k, _)| k.as_str() == "claude") {
+        return Some(k.as_str());
+    }
+    ready
+        .iter()
+        .max_by_key(|(_, u)| {
+            let daily: u64 = u.daily_tokens.iter().copied().sum();
+            let recent: u64 = u.recent_days.iter().map(|d| d.message_count).sum();
+            daily.max(recent).max(u.today_total_tokens)
+        })
+        .map(|(k, _)| k.as_str())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,13 +82,15 @@ pub enum Msg {
 }
 
 pub fn update(ui: &mut UsageUi, msg: Msg, ctx: &ViewCtx<'_>) -> Effect {
-    let _ = ctx;
     match msg {
         Msg::SelectProvider(p) => {
-            if ui.provider.as_deref() == Some(p.as_str()) {
+            let current = effective_provider(ui, &ctx.snapshot.ai.usage).map(str::to_owned);
+            if current.as_deref() == Some(p.as_str()) {
                 ui.provider = None;
+                ui.show_all = true;
             } else {
                 ui.provider = Some(p);
+                ui.show_all = false;
             }
             ui.cache.clear();
         }
@@ -215,8 +257,57 @@ pub fn hit_test_day(x: f32, bounds_width: f32, label_w: f32, n_days: usize) -> O
     Some(t.clamp(0.0, (n_days - 1) as f32) as usize)
 }
 
+/// Format the 7-day trend readout line (safe against heterogeneous series lengths).
+pub fn format_trend_readout(
+    series: &[TrendSeries],
+    days: &[String],
+    hovered_day: Option<usize>,
+    value_mode: bool,
+) -> String {
+    let n = series.iter().map(|s| s.points.len()).max().unwrap_or(0);
+    if n == 0 {
+        return String::new();
+    }
+    let fmt_v = |v: f64| if value_mode { fmt_money(v) } else { fmt_tokens(v) };
+    if let Some(h) = hovered_day.filter(|&h| h < n) {
+        let parts: Vec<String> = series
+            .iter()
+            .map(|s| {
+                let v = s.points.get(h).copied().unwrap_or(0.0);
+                format!("{} {}", provider_label(&s.provider), fmt_v(v))
+            })
+            .collect();
+        let d_lbl = short_day_label(days, h);
+        if d_lbl.is_empty() {
+            parts.join(" · ")
+        } else {
+            format!("{d_lbl} · {}", parts.join(" · "))
+        }
+    } else {
+        let parts: Vec<String> = series
+            .iter()
+            .map(|s| {
+                let sum: f64 = s.points.iter().sum();
+                format!("{} {}", provider_label(&s.provider), fmt_v(sum))
+            })
+            .collect();
+        let first = short_day_label(days, 0);
+        let last = short_day_label(days, n.saturating_sub(1));
+        let span = if !first.is_empty() && !last.is_empty() {
+            format!("{first} → {last} · ")
+        } else {
+            String::new()
+        };
+        format!(
+            "{span}7d {}{}",
+            parts.join(" · "),
+            if value_mode { " est." } else { "" }
+        )
+    }
+}
+
 struct TrendCanvas<'a> {
-    cache: &'a Cache,
+    cache: &'a MultiSizeCache,
     series: Vec<TrendSeries>,
     hovered: Option<usize>,
     value_mode: bool,
@@ -247,7 +338,7 @@ impl canvas::Program<Msg> for TrendCanvas<'_> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<Msg>> {
-        let n = self.series.first().map_or(0, |s| s.points.len());
+        let n = self.series.iter().map(|s| s.points.len()).max().unwrap_or(0);
         if n == 0 {
             return None;
         }
@@ -278,7 +369,7 @@ impl canvas::Program<Msg> for TrendCanvas<'_> {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let geo = self.cache.draw(renderer, bounds.size(), |frame| {
-            let n = self.series.first().map_or(0, |s| s.points.len());
+            let n = self.series.iter().map(|s| s.points.len()).max().unwrap_or(0);
             if n == 0 || bounds.width <= 40.0 || bounds.height <= 12.0 {
                 return;
             }
@@ -398,10 +489,12 @@ pub fn view<'a>(ui: &'a UsageUi, ctx: ViewCtx<'a>) -> Element<'a, Msg> {
         .map(|(k, _)| k)
         .collect();
 
+    let active_filter = effective_provider(ui, usage);
+
     // ---- Chip selector row (Flow/Wrap) ----
     let mut chips: Vec<Element<'a, Msg>> = Vec::new();
     for k in &ready_keys {
-        let active = ui.provider.as_deref().is_none_or(|f| f == k.as_str());
+        let active = active_filter.is_none_or(|f| f == k.as_str());
         let opacity = if active { 1.0 } else { 0.35 };
         chips.push(chip_tag(
             t,
@@ -439,43 +532,10 @@ pub fn view<'a>(ui: &'a UsageUi, ctx: ViewCtx<'a>) -> Element<'a, Msg> {
     .width(Length::Fill);
 
     // ---- 7-day trend canvas + readout line ----
-    let series = build_trend_series(usage, t, ui.provider.as_deref(), ui.value_mode);
+    let series = build_trend_series(usage, t, active_filter, ui.value_mode);
     if !series.is_empty() {
         let days = &ctx.snapshot.ai.usage_days;
-        let n = series[0].points.len();
-        let fmt_v = |v: f64| if ui.value_mode { fmt_money(v) } else { fmt_tokens(v) };
-        let readout_text = if let Some(h) = ui.hovered_day.filter(|&h| h < n) {
-            let parts: Vec<String> = series
-                .iter()
-                .map(|s| format!("{} {}", provider_label(&s.provider), fmt_v(s.points[h])))
-                .collect();
-            let d_lbl = short_day_label(days, h);
-            if d_lbl.is_empty() {
-                parts.join(" · ")
-            } else {
-                format!("{d_lbl} · {}", parts.join(" · "))
-            }
-        } else {
-            let parts: Vec<String> = series
-                .iter()
-                .map(|s| {
-                    let sum: f64 = s.points.iter().sum();
-                    format!("{} {}", provider_label(&s.provider), fmt_v(sum))
-                })
-                .collect();
-            let first = short_day_label(days, 0);
-            let last = short_day_label(days, n.saturating_sub(1));
-            let span = if !first.is_empty() && !last.is_empty() {
-                format!("{first} → {last} · ")
-            } else {
-                String::new()
-            };
-            format!(
-                "{span}7d {}{}",
-                parts.join(" · "),
-                if ui.value_mode { " est." } else { "" }
-            )
-        };
+        let readout_text = format_trend_readout(&series, days, ui.hovered_day, ui.value_mode);
         let readout_col = if ui.hovered_day.is_some() {
             t.foreground
         } else {
@@ -502,7 +562,8 @@ pub fn view<'a>(ui: &'a UsageUi, ctx: ViewCtx<'a>) -> Element<'a, Msg> {
                 text(elide_right(&readout_text, inner_w, cap_px))
                     .font(MONO)
                     .size(cap_px)
-                    .color(color(readout_col)),
+                    .color(color(readout_col))
+                    .wrapping(Wrapping::None),
             ]
             .spacing(sp_xs)
             .width(Length::Fill),
@@ -513,7 +574,7 @@ pub fn view<'a>(ui: &'a UsageUi, ctx: ViewCtx<'a>) -> Element<'a, Msg> {
     let shown_keys: Vec<&String> = ready_keys
         .iter()
         .copied()
-        .filter(|k| ui.provider.as_deref().is_none_or(|f| f == k.as_str()))
+        .filter(|k| active_filter.is_none_or(|f| f == k.as_str()))
         .collect();
 
     for k in shown_keys {
@@ -741,5 +802,57 @@ mod tests {
 
         assert_eq!(hit_test_day(38.0, 300.0, 38.0, 7), Some(0));
         assert_eq!(hit_test_day(298.0, 300.0, 38.0, 7), Some(6));
+    }
+
+    #[test]
+    fn trend_readout_handles_mismatched_series_lengths_without_panicking() {
+        let t = OmarchyTheme::default();
+        let series = vec![
+            TrendSeries { provider: "claude".into(), points: vec![100.0, 200.0, 300.0, 400.0, 500.0], tone: t.yellow },
+            TrendSeries { provider: "codex".into(), points: vec![50.0, 60.0], tone: t.cyan },
+        ];
+        let days: Vec<String> = (1..=5).map(|d| format!("2026-12-0{d}")).collect();
+        // Hover past shorter series' length -> safely reads 0 for codex instead of panicking
+        let r = format_trend_readout(&series, &days, Some(4), false);
+        assert_eq!(r, "12-05 · Claude 500 · Codex 0");
+        // Hover way out of range -> gracefully falls back to 7d totals
+        let oob = format_trend_readout(&series, &days, Some(99), false);
+        assert!(oob.contains("Claude 2K") || oob.contains("Claude 1K") || oob.contains("7d Claude"));
+    }
+
+    #[test]
+    fn multi_provider_defaults_to_single_claude_and_toggles_to_all() {
+        let mut snap = infomarchy_core::Snapshot::default();
+        for id in ["agy", "claude", "codex", "grok", "hermes"] {
+            snap.ai.usage.insert(
+                id.into(),
+                ProviderUsage { ready: true, ..Default::default() },
+            );
+        }
+        let settings = infomarchy_core::DashboardSettings::default();
+        let theme = OmarchyTheme::default();
+        let ctx = ViewCtx {
+            snapshot: &snap,
+            settings: &settings,
+            theme: &theme,
+            privacy: false,
+            keyboard_available: false,
+            now_ms: 0,
+            anim: std::time::Instant::now(),
+            width: 560.0,
+            project_filter: None,
+            selected_pid: None,
+        };
+        let mut ui = UsageUi::default();
+        // Auto-selects claude when >2 providers are ready
+        assert_eq!(effective_provider(&ui, &snap.ai.usage), Some("claude"));
+        // Clicking claude toggles to all providers
+        update(&mut ui, Msg::SelectProvider("claude".into()), &ctx);
+        assert_eq!(effective_provider(&ui, &snap.ai.usage), None);
+        assert!(ui.show_all);
+        // Clicking agy selects agy exclusively
+        update(&mut ui, Msg::SelectProvider("agy".into()), &ctx);
+        assert_eq!(effective_provider(&ui, &snap.ai.usage), Some("agy"));
+        assert!(!ui.show_all);
     }
 }

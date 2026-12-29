@@ -10,6 +10,7 @@
 //!   tag, and row click toggling the dashboard-wide project filter.
 
 use iced::mouse;
+use iced::widget::text::Wrapping;
 use iced::widget::{column, container, mouse_area, row, text, Row};
 use iced::{Alignment, Border, Element, Length};
 use infomarchy_core::repo::RepoHealth;
@@ -218,7 +219,8 @@ pub fn view_changes_with<'a>(expanded_key: Option<&str>, ctx: ViewCtx<'a>) -> El
     let body_sm_px = ctx.px(font::BODY_SMALL);
     let sp_xs = ctx.sp(spacing::XS);
     let sp_sm = ctx.sp(spacing::SM);
-    let inner_w = (ctx.width / 3.0).max(240.0);
+    // `layout.rs` already passes the per-card width in `ctx.width`!
+    let inner_w = (ctx.width - ctx.sp(spacing::XL) * 2.0).max(160.0);
 
     let filtered: Vec<&RepoHealth> = ctx
         .snapshot
@@ -239,8 +241,8 @@ pub fn view_changes_with<'a>(expanded_key: Option<&str>, ctx: ViewCtx<'a>) -> El
     );
 
     let mut rows = column![].spacing(sp_sm).width(Length::Fill);
-    let name_w = (120.0 * fs).round();
-    let sum_w = (inner_w - name_w - 40.0).max(80.0);
+    let name_w = (120.0 * fs).round().min(inner_w * 0.35);
+    let sum_w = (inner_w - name_w - 7.0 - sp_sm * 5.0 - 16.0).max(60.0);
 
     for p in shown {
         let Some(c) = &p.changes else { continue };
@@ -261,16 +263,19 @@ pub fn view_changes_with<'a>(expanded_key: Option<&str>, ctx: ViewCtx<'a>) -> El
                     .font(name_font)
                     .size(body_sm_px)
                     .color(color(t.foreground))
-                    .width(Length::Fixed(name_w)),
+                    .width(Length::Fixed(name_w))
+                    .wrapping(Wrapping::None),
                 text(elide_right(&change_summary(c), sum_w, cap_px))
                     .font(MONO)
                     .size(cap_px)
                     .color(color(sum_col))
-                    .width(Length::Fill),
+                    .width(Length::Fill)
+                    .wrapping(Wrapping::None),
                 text(if expanded { "▴" } else { "▾" })
                     .font(MONO)
                     .size(cap_px)
-                    .color(color(t.text_faint())),
+                    .color(color(t.text_faint()))
+                    .wrapping(Wrapping::None),
             ]
             .spacing(sp_sm)
             .align_y(Alignment::Center)
@@ -370,8 +375,11 @@ pub fn view_projects<'a>(ctx: ViewCtx<'a>) -> Element<'a, Msg> {
     let cap_px = ctx.px(font::CAPTION);
     let body_sm_px = ctx.px(font::BODY_SMALL);
     let sp_sm = ctx.sp(spacing::SM);
-    let inner_w = (ctx.width / 3.0).max(260.0);
-    let max_name_w = (120.0 * fs).round();
+    // `layout.rs` already passes the per-card width in `ctx.width`!
+    let inner_w = (ctx.width - ctx.sp(spacing::XL) * 2.0).max(160.0);
+    let max_name_w = (120.0 * fs).round().min(inner_w * 0.28);
+    let cap_char_w = cap_px * crate::widgets::elide::ADVANCE_EM;
+    let body_char_w = body_sm_px * crate::widgets::elide::ADVANCE_EM;
 
     let projects = &ctx.snapshot.ai.projects;
     let any_blocked = projects
@@ -414,25 +422,38 @@ pub fn view_projects<'a>(ctx: ViewCtx<'a>) -> Element<'a, Msg> {
             d
         };
 
-        let detail_w = (inner_w - max_name_w - 140.0 * fs).max(70.0);
+        let name_elided = elide_middle(title_str, max_name_w, body_sm_px);
+        let status_w = status_lbl.chars().count() as f32 * cap_char_w + ctx.sp(spacing::MD) * 2.0 + 2.0;
+        let name_actual_w = name_elided.chars().count() as f32 * body_char_w;
+        let agents_str = format!("{} AI", p.agents.len());
+        let agents_w = agents_str.chars().count() as f32 * cap_char_w;
+        let open_w = if p.cwd.is_empty() {
+            0.0
+        } else {
+            4.0 * cap_char_w + ctx.sp(spacing::MD) * 2.0 + sp_sm + 2.0
+        };
+        let detail_w = (inner_w - status_w - name_actual_w - agents_w - open_w - sp_sm * 6.0 - 4.0).max(40.0);
         // Left clickable region toggles project filter; OPEN tag is a sibling so
         // clicking OPEN never also fires the row's filter toggle.
         let left_click = mouse_area(
             row![
                 chip_tag(t, status_lbl, tone, 1.0, None, None),
-                text(elide_middle(title_str, max_name_w, body_sm_px))
+                text(name_elided)
                     .font(MONO_BOLD)
                     .size(body_sm_px)
-                    .color(color(t.foreground)),
+                    .color(color(t.foreground))
+                    .wrapping(Wrapping::None),
                 text(elide_right(&detail, detail_w, cap_px))
                     .font(MONO)
                     .size(cap_px)
                     .color(color(t.text_dim()))
-                    .width(Length::Fill),
-                text(format!("{} AI", p.agents.len()))
+                    .width(Length::Fill)
+                    .wrapping(Wrapping::None),
+                text(agents_str)
                     .font(MONO)
                     .size(cap_px)
-                    .color(color(t.text_faint())),
+                    .color(color(t.text_faint()))
+                    .wrapping(Wrapping::None),
             ]
             .spacing(sp_sm)
             .align_y(Alignment::Center)

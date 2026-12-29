@@ -69,8 +69,8 @@ pub fn parse_proc_stat(stat: &str) -> Option<ParsedStat> {
     if close <= open {
         return None;
     }
-    let comm = stat[open + 1..close].to_owned();
-    let after = stat.get(close + 2..)?.trim_end();
+    let comm = stat.get(open + 1..close)?.to_owned();
+    let after = stat.get(close + 1..)?.strip_prefix(' ')?.trim_end();
     let f: Vec<&str> = after.split(' ').collect();
     if f.len() < 22 {
         return None;
@@ -289,7 +289,7 @@ pub fn read_regular_file_head(path: &Path, max_bytes: usize) -> Option<String> {
 /// Discard a truncated leading line from a tail read.
 pub fn drop_partial_first_line(text: &str) -> &str {
     match text.find('\n') {
-        Some(idx) => &text[idx + 1..],
+        Some(idx) => text.get(idx + 1..).unwrap_or(""),
         None => "",
     }
 }
@@ -562,6 +562,13 @@ mod tests {
         assert_eq!(s.threads, 4);
         assert_eq!(s.start_ticks, 12345);
         assert_eq!(s.rss_pages, 512);
+
+        // Multi-byte UTF-8 inside comm and right after ')' never panics
+        let utf8_line = "42 (café—bot) S 10 42 42 0 42 0 0 0 0 0 1 2 0 0 20 0 1 0 100 0 10\n";
+        let s2 = parse_proc_stat(utf8_line).unwrap();
+        assert_eq!(s2.comm, "café—bot");
+        assert_eq!(s2.rss_pages, 10);
+        assert!(parse_proc_stat("42 (café—bot)é S 10").is_none());
     }
 
     #[test]

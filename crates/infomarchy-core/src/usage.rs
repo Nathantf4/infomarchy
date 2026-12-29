@@ -101,7 +101,9 @@ impl TokenUsage {
 pub struct RecentDay {
     /// `YYYY-MM-DD` local day.
     pub date: String,
-    /// Tokens (historical name kept for compatibility).
+    /// Tokens (historical name kept for compatibility; also accepts `tokens`
+    /// and `totalTokens` emitted by OpenCode / TS snapshots).
+    #[serde(alias = "tokens", alias = "totalTokens")]
     pub message_count: u64,
 }
 
@@ -119,4 +121,19 @@ pub struct UsageValue {
     pub unpriced: Vec<String>,
     #[serde(deserialize_with = "null_default")]
     pub totals: TokenUsage,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_day_accepts_message_count_and_tokens_aliases() {
+        let a: RecentDay = serde_json::from_str(r#"{"date":"2026-12-28","messageCount":42}"#).unwrap();
+        let b: RecentDay = serde_json::from_str(r#"{"date":"2026-12-28","tokens":983144}"#).unwrap();
+        let c: RecentDay = serde_json::from_str(r#"{"date":"2026-12-28","totalTokens":77}"#).unwrap();
+        assert_eq!(a.message_count, 42);
+        assert_eq!(b.message_count, 983_144);
+        assert_eq!(c.message_count, 77);
+    }
 }

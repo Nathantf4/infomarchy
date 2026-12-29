@@ -14,6 +14,7 @@
 //!
 //! Owned by **ui-shell**.
 
+use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{column, container, row, scrollable, space};
 use iced::{Element, Length, Padding};
 use infomarchy_core::theme::spacing;
@@ -224,6 +225,23 @@ pub fn compute_geometry(
     }
 }
 
+/// Embedded scrollbar width + spacing reserved on the right column so the
+/// scrollbar never overlaps right-aligned numbers in USAGE / MACHINE / UPSTAIRS.
+pub const RIGHT_SCROLLBAR_WIDTH: f32 = 6.0;
+pub const RIGHT_SCROLLBAR_SPACING: f32 = 4.0;
+pub const RIGHT_SCROLLBAR_GUTTER: f32 = RIGHT_SCROLLBAR_WIDTH + RIGHT_SCROLLBAR_SPACING;
+
+/// Effective content width handed to right-column cards and footer (`P1 #1`).
+/// In 2-column mode this is `geom.right_width - RIGHT_SCROLLBAR_GUTTER` (never
+/// `left_width`!). In narrow stacked mode it matches `geom.right_width`.
+pub fn right_card_width(geom: LayoutGeometry) -> f32 {
+    if geom.stacked_narrow {
+        geom.right_width.max(200.0)
+    } else {
+        (geom.right_width - RIGHT_SCROLLBAR_GUTTER).max(200.0)
+    }
+}
+
 /// Build the complete desk / overlay layout for a surface of `(width, height)`.
 pub fn desk<'a>(
     app: &'a App,
@@ -238,8 +256,11 @@ pub fn desk<'a>(
     let on = |id: &str| ctx.settings.section_enabled(id);
 
     let left_ctx = ViewCtx { width: geom.left_width, ..ctx };
-    let right_ctx = ViewCtx { width: geom.right_width.max(geom.left_width), ..ctx };
+    let right_inner_w = right_card_width(geom);
+    let right_ctx = ViewCtx { width: right_inner_w, ..ctx };
+    let right_footer_ctx = ViewCtx { width: geom.right_width.max(200.0), ..ctx };
     let header_grab_h = pad + (20.0 * fs).round();
+    let right_gap = (gap * 0.75).round().max(4.0);
 
     let attention_count = visible_attention_count(ctx.snapshot, ctx.settings, ctx.project_filter, ctx.now_ms);
 
@@ -338,7 +359,7 @@ pub fn desk<'a>(
     // ---- RIGHT COLUMN ----
     let enabled_right: Vec<&String> = ctx.settings.right_order.iter().filter(|id| on(id)).collect();
     let show_right = !enabled_right.is_empty() || on("lanes");
-    let mut right_col = column![].spacing(gap).width(Length::Fill);
+    let mut right_cards = column![].spacing(right_gap).width(Length::Fill);
     for id in enabled_right {
         let card_el = match id.as_str() {
             "usage" => charts::view_usage(&app.charts, right_ctx).map(Message::Charts),
@@ -355,13 +376,11 @@ pub fn desk<'a>(
             Message::ReorderRight { id: id.clone(), delta: -1 },
             Message::ReorderRight { id: id.clone(), delta: 1 },
         );
-        right_col = right_col.push(draggable);
+        right_cards = right_cards.push(draggable);
     }
     if on("lanes") {
-        right_col = right_col.push(cards::view_lanes(right_ctx).map(Message::Cards));
+        right_cards = right_cards.push(cards::view_lanes(right_ctx).map(Message::Cards));
     }
-    // Footer legend + `Infomarchy v1.4.1 · ABOUT` under the last right-column card
-    right_col = right_col.push(strip::footer(right_ctx, strip::APP_VERSION));
 
     // ---- TOP MODULE STRIP ----
     let unlock_count = app.privacy_unlock.display_count(app.anim_now);
@@ -380,23 +399,46 @@ pub fn desk<'a>(
         left: gap * 2.0 + stage_reservation,
     };
 
+    let vbar = Scrollbar::new()
+        .width(RIGHT_SCROLLBAR_WIDTH)
+        .scroller_width(4.0)
+        .margin(1.0)
+        .spacing(RIGHT_SCROLLBAR_SPACING);
+
     let body: Element<'a, Message> = if geom.stacked_narrow || height < 720.0 {
         let mut stacked = column![top_strip, left].spacing(gap).width(Length::Fill);
         if show_right {
-            stacked = stacked.push(right_col);
-        } else {
-            stacked = stacked.push(strip::footer(left_ctx, strip::APP_VERSION));
+            stacked = stacked.push(right_cards);
         }
+        stacked = stacked.push(strip::footer(left_ctx, strip::APP_VERSION));
         scrollable(stacked)
+            .direction(Direction::Vertical(vbar))
             .width(Length::Fill)
             .height(Length::Fill)
             .style(style::scrollable_style(ctx.theme))
             .into()
     } else if show_right {
-        let right_pane = scrollable(column![right_col, space().height(Length::Shrink)].width(Length::Fill))
-            .width(Length::Fixed(geom.right_width))
-            .height(Length::Fill)
+        // Reserve room for top padding, bottom padding, strip (~28*fs), gap, and footer (~18*fs)
+        // so the right-column scrollable shrinks to its cards when they fit (keeping footer right
+        // underneath UPSTAIRS like the golden screenshot) and caps with an embedded non-overlapping
+        // scrollbar when all providers overflow — keeping `ABOUT` always visible & clickable!
+        let footer_reserve = (22.0 * fs).round();
+        let strip_reserve = (32.0 * fs).round();
+        let right_scroll_max = (height - padding.top - padding.bottom - strip_reserve - gap - footer_reserve - right_gap)
+            .max(200.0);
+        let right_scroll = scrollable(right_cards)
+            .direction(Direction::Vertical(vbar))
+            .width(Length::Fill)
+            .height(Length::Shrink)
             .style(style::scrollable_style(ctx.theme));
+        let right_pane = column![
+            container(right_scroll).width(Length::Fill).max_height(right_scroll_max),
+            strip::footer(right_footer_ctx, strip::APP_VERSION),
+            space().height(Length::Fill),
+        ]
+        .spacing(right_gap)
+        .width(Length::Fixed(geom.right_width))
+        .height(Length::Fill);
         column![
             top_strip,
             row![left, right_pane].spacing(gap).width(Length::Fill).height(Length::Fill),
@@ -486,6 +528,9 @@ mod tests {
         assert_eq!(g3.right_width, 560.0);
         assert_eq!(g3.left_width, 2560.0 - 560.0 - 40.0);
         assert_eq!(g3.heat_columns, 3);
+        // P1 #1 regression check: right cards must receive right_width minus gutter, NEVER left_width
+        assert_eq!(right_card_width(g3), 560.0 - RIGHT_SCROLLBAR_GUTTER);
+        assert!(right_card_width(g3) < g3.left_width);
     }
 
     #[test]

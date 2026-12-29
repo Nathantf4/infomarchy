@@ -129,18 +129,28 @@ pub fn valid_http_url(url: &str) -> Option<&str> {
 }
 
 fn spawn_detached(argv: &[String]) -> std::io::Result<()> {
+    let _ = spawn_detached_pid(argv)?;
+    Ok(())
+}
+
+/// Spawn `argv` detached (never killed on drop) and reap it asynchronously on
+/// the Tokio runtime once it exits so no zombie processes accumulate.
+fn spawn_detached_pid(argv: &[String]) -> std::io::Result<Option<u32>> {
     let (prog, args) = argv
         .split_first()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty argv"))?;
-    // Spawn detached without kill_on_drop so the launched terminal/browser
-    // outlives the action task cleanly.
-    let _child = std::process::Command::new(prog)
+    let mut child = Command::new(prog)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(false)
         .spawn()?;
-    Ok(())
+    let pid = child.id();
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    Ok(pid)
 }
 
 /// Graceful stop for a background Claude daemon session (`claude stop <id>`).
@@ -534,5 +544,30 @@ mod tests {
 
         let only_proxy = vec![("org.mpris.MediaPlayer2.playerctld".into(), "Paused".into())];
         assert_eq!(select_mpris_player(&only_proxy), Some("org.mpris.MediaPlayer2.playerctld"));
+    }
+
+    #[tokio::test]
+    async fn spawn_detached_reaps_exited_child_without_leaving_zombie() {
+        let started = std::time::Instant::now();
+        let pid = spawn_detached_pid(&["/bin/sleep".into(), "0.1".into()])
+            .expect("spawn /bin/sleep")
+            .expect("child pid");
+        // Detached spawn must return immediately without waiting for the child.
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // Once the child exits, the background reaper must reap it so `/proc/<pid>/stat`
+        // disappears rather than lingering in zombie ('Z') state.
+        let stat_path = Path::new("/proc").join(pid.to_string()).join("stat");
+        let mut reaped = false;
+        for _ in 0..40 {
+            match std::fs::read_to_string(&stat_path) {
+                Err(_) => {
+                    reaped = true;
+                    break;
+                }
+                Ok(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        assert!(reaped, "detached child pid {pid} was not reaped (zombie leaked)");
     }
 }

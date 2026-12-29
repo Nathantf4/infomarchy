@@ -119,29 +119,37 @@ pub fn footer<'a>(ctx: ViewCtx<'a>, version: &str) -> Element<'a, Message> {
     let t = ctx.theme;
     let fs_caption = ctx.px(font::CAPTION);
     let ver_str = format!("Infomarchy v{version}  ·  ABOUT");
-    let ver_w = crate::widgets::measure_width(&ver_str, fs_caption) + ctx.sp(spacing::MD);
+    // Extra safety margin on monospace advance so `ABOUT` is never wrapped or clipped.
+    let ver_w = crate::widgets::measure_width(&ver_str, fs_caption) * 1.06 + ctx.sp(spacing::MD) + 6.0;
     let legend_raw = if ctx.keyboard_available {
         "SUPER+I hide desk  ·  SUPER+D / ESC close  ·  SUPER+SHIFT+I privacy ×3 off  ·  right-click a card to inspect"
     } else {
         "SUPER+I hide desk  ·  SUPER+D show desktop  ·  SUPER+SHIFT+I privacy ×3 off  ·  right-click a card to inspect"
     };
-    let avail = (ctx.width - ver_w).max(40.0);
+    let avail = (ctx.width - ver_w).max(0.0);
     let legend = elide_right(legend_raw, avail, fs_caption);
 
-    let about_btn = button(text(ver_str).font(MONO).size(fs_caption))
-        .padding(0)
-        .on_press(Message::OpenAbout)
-        .style(style::ghost_text_button_style(t.text_faint(), t.foreground));
+    let about_btn = button(
+        text(ver_str)
+            .font(MONO)
+            .size(fs_caption)
+            .wrapping(text::Wrapping::None),
+    )
+    .padding(0)
+    .on_press(Message::OpenAbout)
+    .style(style::ghost_text_button_style(t.text_faint(), t.foreground));
 
-    row![
-        text(legend).font(MONO).size(fs_caption).color(color(t.text_dim())),
-        space::horizontal(),
-        about_btn,
-    ]
-    .spacing(ctx.sp(spacing::MD))
-    .width(Length::Fill)
-    .align_y(Alignment::Center)
-    .into()
+    let mut r = row![].spacing(ctx.sp(spacing::MD)).width(Length::Fill).align_y(Alignment::Center);
+    if !legend.is_empty() {
+        r = r.push(
+            text(legend)
+                .font(MONO)
+                .size(fs_caption)
+                .color(color(t.text_dim()))
+                .wrapping(text::Wrapping::None),
+        );
+    }
+    r.push(space::horizontal()).push(about_btn).into()
 }
 
 /// Centered ABOUT modal (`InfoView.qml` L3353-3397):
